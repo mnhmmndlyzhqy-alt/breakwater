@@ -667,6 +667,14 @@ class MeshBuilder {
     this.i8 = new Int8Array(this.buffer);
   }
 
+  /** Whatever `build` adds belongs to a building that stands as `level` says (see world/lay.js); null: on the land itself. */
+  mark(level, build) {
+    const from = this.vertexCount;
+    build(this);
+    if (this.vertexCount > from) (this.levels ||= []).push({ from, to: this.vertexCount, level });
+    return this;
+  }
+
   /** Subsequent geometry is rotated by yaw and then translated. */
   setTransform(x = 0, y = 0, z = 0, yaw = 0) {
     this.tx = x;
@@ -1072,7 +1080,7 @@ class MeshBuilder {
     const out = {
       vertices: new Uint8Array(buffer.transfer ? buffer.transfer(bytes) : buffer.slice(0, bytes)),
       indices: new Uint32Array(indices.buffer.transfer ? indices.buffer.transfer(words) : indices.buffer.slice(0, words)),
-      vertexCount: this.vertexCount, indexCount: this.indexCount, min: this.min, max: this.max,
+      vertexCount: this.vertexCount, indexCount: this.indexCount, min: this.min, max: this.max, levels: this.levels,
     };
     this.buffer = this.f32 = this.u8 = this.i8 = this.indices = null;
     return out;
@@ -1086,11 +1094,128 @@ class MeshBuilder {
       indexCount: this.indexCount,
       min: this.min.slice(),
       max: this.max.slice(),
+      levels: this.levels,
     };
   }
 }
 
 return { STRIDE, FLAG, material, partition, MeshBuilder };
+})();
+const __m_world_lay_js = (() => {
+// The lie of the land: gentle rises under the older quarters, as cities have that were built where
+// there was water and not where it was flat. The whole city is built level and then laid over this
+// (see drape.js), which only ever moves things up or down: upright lines stay upright, doors keep
+// meeting their pavement, and nothing opens up between one thing and the next.
+//
+// The surface is made of flat triangles, sixteen metres to a side, all of whose edges the geometry is
+// cut along. That way things a finger's breadth above each other, like the markings on a road, stay
+// that far apart everywhere.
+
+const FACET = 16;
+const X0 = -656, Z0 = -656, NX = 70, NZ = 80; // corners of the first square, and how many there are
+
+/** [x, z, radius, height]: each a smooth swell that is quite level at its top and at its foot. */
+const SWELLS = [
+  [-418, 150, 212, 12.5], // the villas, with a view of the bay
+  [-110, 462, 130, 5.5], // the south side
+  [-420, -400, 215, 8], // the works, above the harbour's smoke
+  [-55, -120, 195, 6], // downtown
+  [252, -128, 128, 4.5], // behind the hotels
+  [252, 468, 118, 4.5],
+];
+
+const nodes = new Float32Array((NX + 1) * (NZ + 1));
+for (let j = 0; j <= NZ; j++) {
+  for (let i = 0; i <= NX; i++) {
+    const x = X0 + i * FACET, z = Z0 + j * FACET;
+    let h = 0;
+    for (const [cx, cz, r, top] of SWELLS) {
+      const d = Math.hypot(x - cx, z - cz) / r;
+      if (d < 1) h += top * (0.5 + 0.5 * Math.cos(d * Math.PI));
+    }
+    nodes[j * (NX + 1) + i] = h;
+  }
+}
+/** Squares in which there is nothing to do. */
+const level = new Uint8Array(NX * NZ);
+for (let j = 0; j < NZ; j++) for (let i = 0; i < NX; i++) {
+  const k = j * (NX + 1) + i;
+  level[j * NX + i] = nodes[k] === 0 && nodes[k + 1] === 0 && nodes[k + NX + 1] === 0 && nodes[k + NX + 2] === 0 ? 1 : 0;
+}
+
+// While the city is being built everything is level: what is built is raised once, all of it, at the end.
+let building = false;
+function buildLevel(on) {
+  building = on;
+}
+
+/** How far the land has risen at a point, whether or not it is being built on. */
+function rise(x, z) {
+  const u = (x - X0) / FACET, v = (z - Z0) / FACET, i = Math.floor(u), j = Math.floor(v);
+  if (i < 0 || j < 0 || i >= NX || j >= NZ || level[j * NX + i]) return 0;
+  const k = j * (NX + 1) + i, fx = u - i, fz = v - j, a = nodes[k], c = nodes[k + NX + 2];
+  if (fx > fz) {
+    const b = nodes[k + 1];
+    return a + (b - a) * fx + (c - b) * fz;
+  }
+  const d = nodes[k + NX + 1];
+  return a + (c - d) * fx + (d - a) * fz;
+}
+
+/** The same for those who ask how high the ground is: nothing while the city is still being built. */
+const lift = (x, z) => (building ? 0 : rise(x, z));
+
+/**
+ * How a building on the rectangle `r` stands on sloping land. Its street floor takes up the slope: at
+ * the bottom that follows the pavement, and from `foot` metres up all is level, `up` metres higher
+ * than it was built. `clear`: how far the land may reach above that at its highest corner. Null on
+ * land that is level anyway.
+ */
+function footing(r, foot = 4.4, clear = 0.9) {
+  if (isLevel(r.x0, r.z0, r.x1, r.z1)) return null;
+  let low = Infinity, high = -Infinity;
+  for (const u of [0, 0.5, 1]) for (const v of [0, 0.5, 1]) {
+    const h = rise(r.x0 + (r.x1 - r.x0) * u, r.z0 + (r.z1 - r.z0) * v);
+    low = Math.min(low, h);
+    high = Math.max(high, h);
+  }
+  return { foot, up: Math.max((low + high) / 2, high - clear) };
+}
+
+/** How far something moves up that was built at (x, y, z), `y` metres above level ground, as part of a building or not. */
+function raised(x, y, z, level = null) {
+  const h = rise(x, z);
+  if (!level) return h;
+  return y >= level.foot ? level.up : y <= 0 ? h : h + (level.up - h) * (y / level.foot);
+}
+
+/** The other way round: at which height was it built that is now at `y`? */
+function lowered(x, y, z, level = null) {
+  const h = rise(x, z);
+  if (!level) return y - h;
+  return y - level.up >= level.foot ? y - level.up : (y - h) / (1 + (level.up - h) / level.foot);
+}
+
+/** How high a collider reaches at a point: what is no building lies as the land under it does. */
+const topAt = (c, x, z) => (c.lift && !c.level ? c.top - c.lift + rise(x, z) : c.top);
+
+/** Its slope at a point, as [metres up per metre east, per metre south]. */
+function slope(x, z) {
+  const u = (x - X0) / FACET, v = (z - Z0) / FACET, i = Math.floor(u), j = Math.floor(v);
+  if (i < 0 || j < 0 || i >= NX || j >= NZ || level[j * NX + i]) return [0, 0];
+  const k = j * (NX + 1) + i, a = nodes[k], c = nodes[k + NX + 2];
+  if (u - i > v - j) return [(nodes[k + 1] - a) / FACET, (c - nodes[k + 1]) / FACET];
+  return [(c - nodes[k + NX + 1]) / FACET, (nodes[k + NX + 1] - a) / FACET];
+}
+
+/** Is all of a rectangle level? */
+function isLevel(x0, z0, x1, z1) {
+  const i0 = Math.max(0, Math.floor((x0 - X0) / FACET)), i1 = Math.min(NX - 1, Math.floor((x1 - X0) / FACET)), j0 = Math.max(0, Math.floor((z0 - Z0) / FACET)), j1 = Math.min(NZ - 1, Math.floor((z1 - Z0) / FACET));
+  for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) if (!level[j * NX + i]) return false;
+  return true;
+}
+
+return { FACET, buildLevel, rise, lift, footing, raised, lowered, topAt, slope, isLevel };
 })();
 const __m_gfx_layers_js = (() => {
 // Texture-array layer indices. Kept free of DOM code so models can be built and tested in Node.
@@ -1822,7 +1947,7 @@ void main() {
 
   if (uWet > 0.0 && normalize(vNormal).y > 0.8 && (flags & 1u) == 0u) {
     float puddle = smoothstep(0.55, 0.72, vnoise(vWorld.xz * 0.19) * 0.7 + vnoise(vWorld.xz * 0.9) * 0.3);
-    float wet = uWet * (vWorld.y < 1.0 ? 1.0 : 0.6);
+    float wet = uWet;
     albedo *= mix(1.0, 0.68, wet);
     rough = mix(rough, mix(0.3, 0.04, puddle), wet);
     N = normalize(mix(N, vec3(0.0, 1.0, 0.0), puddle * wet));
@@ -2891,6 +3016,7 @@ const __m_gfx_renderer_js = (() => {
 const S = __m_gfx_shaders_js;
 const { createProgram, createTexture, createFramebuffer, FloatStream } = __m_gfx_gl_js;
 const { MeshBuilder, material, STRIDE } = __m_gfx_mesh_js;
+const { rise } = __m_world_lay_js;
 const { L } = __m_gfx_layers_js;
 const { mat4, frustumPlanes, sphereInFrustum, aabbInFrustum, clamp } = __m_core_math_js;
 
@@ -2955,6 +3081,23 @@ function halve(data, size, own, layers) {
   return out;
 }
 
+const SLIM = STRIDE - 4; // a vertex without bones, which only people have
+/** Leaves the bones out of a mesh that has none: 27 MB less for the city. */
+function slim({ vertices, vertexCount }) {
+  const words = STRIDE / 4, less = SLIM / 4, from = new Uint32Array(vertices.buffer, vertices.byteOffset, vertexCount * words), to = new Uint32Array(vertexCount * less);
+  for (let i = 0, p = 0, q = 0; i < vertexCount; i++, p += words, q += less) {
+    to[q] = from[p];
+    to[q + 1] = from[p + 1];
+    to[q + 2] = from[p + 2];
+    to[q + 3] = from[p + 3];
+    to[q + 4] = from[p + 4];
+    to[q + 5] = from[p + 5];
+    to[q + 6] = from[p + 6];
+    to[q + 7] = from[p + 7];
+  }
+  return to;
+}
+
 class Renderer {
   constructor(canvas) {
     const gl = canvas.getContext('webgl2', {
@@ -3000,6 +3143,7 @@ class Renderer {
     this.wounds = 0; // the same, for bodywork that has been hit
     this.breaks = 0; // broken windows
     this.breakAt = new Float32Array(24 * 4);
+    gl.vertexAttribI4ui(10, 0, 0, 0, 0); // what meshes without bones have in their place
     this.fences = []; // one for every frame the card has not finished yet
     this.waited = 0;
     this.invViewProj = mat4.create();
@@ -3239,7 +3383,7 @@ class Renderer {
     }) : null);
     const ao = tex(hw, hh, gl.R8, gl.LINEAR);
     const aoBlur = tex(hw, hh, gl.RG8, gl.LINEAR); // and the shadows of the clouds
-    const ldr = tex(outWidth, outHeight, gl.RGBA8, gl.LINEAR);
+    const ldr = this.quality.temporal ? tex(1, 1, gl.RGBA8, gl.LINEAR) : tex(outWidth, outHeight, gl.RGBA8, gl.LINEAR); // only the plainest quality smooths its edges in a pass of its own
     const bloom = [];
     for (let i = 0; i < BLOOM_LEVELS; i++) {
       const w = Math.max(1, outWidth >> (i + 2)), h = Math.max(1, outHeight >> (i + 2));
@@ -3271,11 +3415,13 @@ class Renderer {
     const gl = this.gl;
     const vbo = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-    gl.bufferData(gl.ARRAY_BUFFER, data.vertices, gl.STATIC_DRAW);
-    const ibo = gl.createBuffer();
+    gl.bufferData(gl.ARRAY_BUFFER, skinned ? data.vertices : slim(data), gl.STATIC_DRAW);
+    const ibo = gl.createBuffer(), short = data.vertexCount < 65536, stride = skinned ? STRIDE : SLIM;
     const mesh = {
       vbo,
       ibo,
+      type: short ? gl.UNSIGNED_SHORT : gl.UNSIGNED_INT, // of its indices, and how many bytes one takes
+      wide: short ? 2 : 4,
       count: data.indexCount,
       parts: data.parts || null, // cells that can be left out one by one
       min: data.min,
@@ -3296,17 +3442,19 @@ class Renderer {
       gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
       gl.enableVertexAttribArray(0);
-      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, STRIDE, 0);
+      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, stride, 0);
       gl.enableVertexAttribArray(1);
-      gl.vertexAttribPointer(1, 4, gl.BYTE, true, STRIDE, 12);
+      gl.vertexAttribPointer(1, 4, gl.BYTE, true, stride, 12);
       gl.enableVertexAttribArray(2);
-      gl.vertexAttribPointer(2, 2, gl.FLOAT, false, STRIDE, 16);
+      gl.vertexAttribPointer(2, 2, gl.FLOAT, false, stride, 16);
       gl.enableVertexAttribArray(3);
-      gl.vertexAttribPointer(3, 4, gl.UNSIGNED_BYTE, true, STRIDE, 24);
+      gl.vertexAttribPointer(3, 4, gl.UNSIGNED_BYTE, true, stride, 24);
       gl.enableVertexAttribArray(4);
-      gl.vertexAttribIPointer(4, 4, gl.UNSIGNED_BYTE, STRIDE, 28);
-      gl.enableVertexAttribArray(10);
-      gl.vertexAttribIPointer(10, 4, gl.UNSIGNED_BYTE, STRIDE, 32);
+      gl.vertexAttribIPointer(4, 4, gl.UNSIGNED_BYTE, stride, 28);
+      if (skinned) {
+        gl.enableVertexAttribArray(10);
+        gl.vertexAttribIPointer(10, 4, gl.UNSIGNED_BYTE, stride, 32);
+      }
       if (instanceBuffer) {
         gl.bindBuffer(gl.ARRAY_BUFFER, instanceBuffer);
         [5, 6, 7, 8, 9, 11].forEach((location, i) => {
@@ -3319,7 +3467,7 @@ class Renderer {
     };
     gl.bindVertexArray(null);
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, data.indices, gl.STATIC_DRAW);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, short ? new Uint16Array(data.indices) : data.indices, gl.STATIC_DRAW);
     if (mesh.instanced) {
       mesh.lanes = [0, 1].map(() => {
         const buffer = gl.createBuffer();
@@ -3421,8 +3569,9 @@ class Renderer {
     // From the air there is no street wall to hide where things end: the whole city is drawn, its
     // finer models reach further, and shadows are spread over more of it. The spread goes in steps,
     // because every change of it moves all shadow edges a little.
-    this.climb = clamp((cam.y - 16) / 80, 0, 1);
-    this.reach = cam.y > 14 ? 3000 : this.quality.city;
+    const high = cam.y - rise(cam.x, cam.z); // above the street, wherever that lies
+    this.climb = clamp((high - 16) / 80, 0, 1);
+    this.reach = high > 14 ? 3000 : this.quality.city;
     const spread = Math.round(this.climb * 4) / 4;
     if (spread !== this.spread) {
       this.spread = spread;
@@ -3611,7 +3760,7 @@ class Renderer {
     let first = 0, end = 0;
     const flush = () => {
       if (end === first) return;
-      gl.drawElements(gl.TRIANGLES, end - first, gl.UNSIGNED_INT, first * 4);
+      gl.drawElements(gl.TRIANGLES, end - first, mesh.type, first * mesh.wide);
       this.stats.draws++;
       this.stats.triangles += (end - first) / 3;
     };
@@ -3644,7 +3793,7 @@ class Renderer {
       const lane = mesh.lanes[laneIndex];
       if (!lane.stream.count || !mesh.skinned) continue;
       gl.bindVertexArray(lane.vao);
-      gl.drawElementsInstanced(gl.TRIANGLES, mesh.count, gl.UNSIGNED_INT, 0, lane.stream.count);
+      gl.drawElementsInstanced(gl.TRIANGLES, mesh.count, mesh.type, 0, lane.stream.count);
       this.stats.draws++;
       this.stats.triangles += (mesh.count / 3) * lane.stream.count;
     }
@@ -3744,7 +3893,7 @@ class Renderer {
       this.drawStatic(cell.detail, planes);
       this.setStaticFade(cell.mix, true);
       gl.bindVertexArray(walls.vao);
-      gl.drawElements(gl.TRIANGLES, cell.count, gl.UNSIGNED_INT, cell.first * 4);
+      gl.drawElements(gl.TRIANGLES, cell.count, walls.type, cell.first * walls.wide);
       this.stats.draws++;
       this.stats.triangles += cell.count / 3;
     }
@@ -3760,7 +3909,7 @@ class Renderer {
     const flush = () => {
       if (end === first) return;
       gl.bindVertexArray(walls.vao);
-      gl.drawElements(gl.TRIANGLES, end - first, gl.UNSIGNED_INT, first * 4);
+      gl.drawElements(gl.TRIANGLES, end - first, walls.type, first * walls.wide);
       this.stats.draws++;
       this.stats.triangles += (end - first) / 3;
     };
@@ -3790,7 +3939,7 @@ class Renderer {
       const lane = mesh.lanes[laneIndex];
       if (!lane.stream.count || mesh.transparent || mesh.skinned || leafy !== undefined && leafy !== mesh.leafy) continue;
       gl.bindVertexArray(lane.vao);
-      gl.drawElementsInstanced(gl.TRIANGLES, mesh.count, gl.UNSIGNED_INT, 0, lane.stream.count);
+      gl.drawElementsInstanced(gl.TRIANGLES, mesh.count, mesh.type, 0, lane.stream.count);
       this.stats.draws++;
       this.stats.triangles += (mesh.count / 3) * lane.stream.count;
     }
@@ -3878,7 +4027,7 @@ class Renderer {
     gl.uniform3fv(glass.u('uSunColor'), env.lightColor);
     for (const mesh of panes) {
       gl.bindVertexArray(mesh.lanes[0].vao);
-      gl.drawElementsInstanced(gl.TRIANGLES, mesh.count, gl.UNSIGNED_INT, 0, mesh.lanes[0].stream.count);
+      gl.drawElementsInstanced(gl.TRIANGLES, mesh.count, mesh.type, 0, mesh.lanes[0].stream.count);
       this.stats.draws++;
     }
     gl.disable(gl.CULL_FACE);
@@ -7344,6 +7493,162 @@ const hasLikeness = (type) => Boolean(KINDS[type] || PALMS[type] || type === 'pi
 
 return { plantFar, hasLikeness };
 })();
+const __m_world_drape_js = (() => {
+// Lays finished geometry over the lie of the land (see lay.js).
+
+const { STRIDE } = __m_gfx_mesh_js;
+const { FACET, raised, slope, isLevel } = __m_world_lay_js;
+
+const F32 = STRIDE / 4;
+const SHORT = 1.2; // metres: across a crease, a triangle no larger than this is off by a hair at most
+
+/**
+ * Raises every vertex of a mesh by the height of the land under it, after cutting its triangles along
+ * the creases of that land. Returns the mesh, or a new one if triangles had to be cut. Without `cut`
+ * they stay whole and in their order, for meshes of which parts are drawn on their own. What belongs to
+ * a building (`mesh.levels`, see MeshBuilder.mark) stands level above its street floor.
+ */
+function drape(mesh, cut = true) {
+  if (!mesh || isLevel(mesh.min[0], mesh.min[2], mesh.max[0], mesh.max[2])) return mesh;
+  let bytes = mesh.vertices, count = mesh.vertexCount, f = new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >> 2);
+  const { indices, indexCount } = mesh, add = [];
+  let out = new Uint32Array(indexCount + 3072), used = 0;
+  const push = (i, j, k) => {
+    if (used + 3 > out.length) {
+      const more = new Uint32Array(out.length * 2);
+      more.set(out);
+      out = more;
+    }
+    out[used] = i;
+    out[used + 1] = j;
+    out[used + 2] = k;
+    used += 3;
+  };
+  // The flat triangle of the land that each vertex is over, once and for all.
+  const facets = cut ? new Int32Array(count) : null;
+  if (cut) for (let i = 0, o = 0; i < count; i++, o += F32) {
+    const u = f[o] / FACET, v = f[o + 2] / FACET, p = Math.floor(u), q = Math.floor(v);
+    facets[i] = ((p + 512) * 1024 + q + 512) * 2 + (u - p > v - q ? 1 : 0);
+  }
+  // Which building each vertex belongs to: 0 for none. An inner mark was made before the one round it.
+  const levels = [null, ...(mesh.levels || []).map((m) => m.level)], owner = mesh.levels ? new Uint16Array(count) : null;
+  for (let i = (mesh.levels || []).length - 1; i >= 0; i--) owner.fill(levels[i + 1] ? i + 1 : 0, mesh.levels[i].from, mesh.levels[i].to);
+  const near = (a, b) => (f[a] - f[b]) ** 2 + (f[a + 2] - f[b + 2]) ** 2 < SHORT * SHORT;
+  // A corner of a piece: [x, y, z, share of the triangle's first, second and third corner].
+  const split = (piece, side) => {
+    const under = [], over = [];
+    for (let i = 0; i < piece.length; i++) {
+      const p = piece[i], q = piece[(i + 1) % piece.length], a = side(p), b = side(q);
+      if (a <= 1e-5) under.push(p);
+      if (a >= -1e-5) over.push(p);
+      if ((a > 1e-5 && b < -1e-5) || (a < -1e-5 && b > 1e-5)) {
+        const t = a / (a - b), m = p.map((v, k) => v + (q[k] - v) * t);
+        under.push(m);
+        over.push(m);
+      }
+    }
+    return [under, over];
+  };
+  const slices = (pieces, value) => {
+    const done = [];
+    for (let piece of pieces) {
+      let lo = Infinity, hi = -Infinity;
+      for (const p of piece) {
+        const v = value(p);
+        lo = Math.min(lo, v);
+        hi = Math.max(hi, v);
+      }
+      for (let line = Math.floor(lo + 1e-4) + 1; line < hi - 1e-4; line++) {
+        const [under, over] = split(piece, (p) => value(p) - line);
+        if (under.length > 2) done.push(under);
+        piece = over;
+      }
+      if (piece.length > 2) done.push(piece);
+    }
+    return done;
+  };
+  for (let t = 0; cut && t < indexCount; t += 3) {
+    const ia = indices[t], ib = indices[t + 1], ic = indices[t + 2], a = ia * F32, b = ib * F32, c = ic * F32;
+    const level = owner ? levels[owner[ia]] : null;
+    const y0 = level ? Math.min(f[a + 1], f[b + 1], f[c + 1]) : 0, y1 = level ? Math.max(f[a + 1], f[b + 1], f[c + 1]) : 0, bent = level && y0 < level.foot - 0.01 && y1 > level.foot + 0.01;
+    if (level && y0 >= level.foot - 0.01) {
+      push(ia, ib, ic);
+      continue;
+    }
+    if (!bent && ((facets[ia] === facets[ib] && facets[ia] === facets[ic]) || (near(a, b) && near(b, c) && near(a, c))
+      || isLevel(Math.min(f[a], f[b], f[c]), Math.min(f[a + 2], f[b + 2], f[c + 2]), Math.max(f[a], f[b], f[c]), Math.max(f[a + 2], f[b + 2], f[c + 2])))) {
+      push(ia, ib, ic);
+      continue;
+    }
+    let pieces = [[[f[a], f[a + 1], f[a + 2], 1, 0, 0], [f[b], f[b + 1], f[b + 2], 0, 1, 0], [f[c], f[c + 1], f[c + 2], 0, 0, 1]]];
+    let whole = []; // above the street floor there are no creases to cut along
+    if (bent) {
+      const [under, over] = split(pieces[0], (p) => p[1] - level.foot);
+      pieces = under.length > 2 ? [under] : [];
+      if (over.length > 2) whole = [over];
+    }
+    pieces = [...slices(slices(slices(pieces, (p) => p[0] / FACET), (p) => p[2] / FACET), (p) => (p[0] - p[2]) / FACET), ...whole];
+    for (const piece of pieces) {
+      const ids = piece.map((p) => {
+        for (const [k, i] of [[3, ia], [4, ib], [5, ic]]) if (p[k] > 0.99999) return i;
+        add.push([ia, ib, ic, p]);
+        return count + add.length - 1;
+      });
+      for (let k = 1; k < ids.length - 1; k++) push(ids[0], ids[k], ids[k + 1]);
+    }
+  }
+  if (add.length) {
+    const next = new Uint8Array((count + add.length) * STRIDE), g = new Float32Array(next.buffer);
+    next.set(bytes.subarray(0, count * STRIDE));
+    const signed = new Int8Array(next.buffer);
+    add.forEach(([ia, ib, ic, p], n) => {
+      const o = (count + n) * STRIDE, w = o / 4, A = ia * STRIDE, B = ib * STRIDE, C = ic * STRIDE, mix = (view, k, s) => view[A / s + k] * p[3] + view[B / s + k] * p[4] + view[C / s + k] * p[5];
+      next.copyWithin(o, A, A + STRIDE); // whatever is the same for the whole triangle
+      g[w] = p[0];
+      g[w + 1] = p[1];
+      g[w + 2] = p[2];
+      for (let k = 12; k < 15; k++) signed[o + k] = Math.round(mix(signed, k, 1));
+      g[w + 4] = mix(g, 4, 4);
+      g[w + 5] = mix(g, 5, 4);
+      for (let k = 24; k < 28; k++) next[o + k] = Math.round(mix(next, k, 1));
+    });
+    bytes = next;
+    count += add.length;
+    f = g;
+  }
+  const n8 = new Int8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let low = Infinity, high = -Infinity;
+  const first = mesh.vertexCount;
+  for (let i = 0; i < count; i++) {
+    const o = i * F32, x = f[o], z = f[o + 2], b = i * STRIDE + 12, level = owner ? levels[owner[i < first ? i : add[i - first][0]]] : null;
+    if (level && f[o + 1] >= level.foot) { // most of the vertices there are
+      const y = f[o + 1] += level.up;
+      if (y < low) low = y;
+      if (y > high) high = y;
+      continue;
+    }
+    // How much of the slope of the land there is left at this height.
+    const share = level ? Math.max(0, 1 - Math.max(0, f[o + 1]) / level.foot) : 1;
+    f[o + 1] += raised(x, f[o + 1], z, level);
+    low = Math.min(low, f[o + 1]);
+    high = Math.max(high, f[o + 1]);
+    const ny = n8[b + 1];
+    if (share && (ny > 12 || ny < -12)) {
+      const [gx, gz] = slope(x, z);
+      if (gx || gz) {
+        const nx = n8[b] - ny * gx * share, nz = n8[b + 2] - ny * gz * share, l = 127 / (Math.hypot(nx, ny, nz) || 1);
+        n8[b] = Math.round(nx * l);
+        n8[b + 1] = Math.round(ny * l);
+        n8[b + 2] = Math.round(nz * l);
+      }
+    }
+  }
+  // The boxes round the parts of it are wrong now in height; see partition, which comes after this.
+  return { ...mesh, vertices: bytes, vertexCount: count, indices: add.length ? out.slice(0, used) : indices.subarray(0, indexCount), indexCount: add.length ? used : indexCount, min: [mesh.min[0], low, mesh.min[2]], max: [mesh.max[0], high, mesh.max[2]] };
+}
+
+return { drape };
+})();
 const __m_world_layout_js = (() => {
 // The hand-authored plan of the city of Breakwater. Metres; +X east, +Z south.
 
@@ -8237,6 +8542,7 @@ const __m_world_terrain_js = (() => {
 
 const { ROADS, SEA_LEVEL, SHORE_X, QUAY_X, CURB, BRIDGE, ISLAND, HILL, HILL_ROAD, AIRFIELD, LAKE, PORT } = __m_world_layout_js;
 const { onCircuit } = __m_world_circuitLine_js;
+const { lift } = __m_world_lay_js;
 const { clamp01, smoothstep, lerp } = __m_core_math_js;
 
 /** Stunt ramps: launch along +yaw. */
@@ -8374,7 +8680,7 @@ function groundHeight(x, z) {
     if (raised(x, z)) h = CURB;
     else if (z > 700 && Math.hypot(x - HELIPAD.x, z - HELIPAD.z) < HELIPAD.radius) h = HELIPAD.height;
   }
-  return h + hillRoadBed(x, z) + rampHeight(x, z);
+  return h + hillRoadBed(x, z) + rampHeight(x, z) + lift(x, z);
 }
 
 /** The ground as it is drawn: the same, except that under a timber deck it stays below the boards. */
@@ -8653,6 +8959,8 @@ const { L } = __m_gfx_layers_js;
 const { buildProps } = __m_gfx_models_props_js;
 const { STREET_REACH } = __m_gfx_models_streetProps_js;
 const { hasLikeness } = __m_world_groves_js;
+const { rise } = __m_world_lay_js;
+const { drape } = __m_world_drape_js;
 const { mat4 } = __m_core_math_js;
 const { linear } = __m_core_util_js;
 const { cellDistance } = __m_gfx_renderer_js;
@@ -8923,7 +9231,7 @@ class WorldView {
   /** Blades of grass round the camera. */
   drawGrass(camera) {
     const r = this.renderer;
-    if (!r.quality.grass || camera.y > 14) return;
+    if (!r.quality.grass || camera.y - rise(camera.x, camera.z) > 14) return;
     const cx = Math.round(camera.x), cz = Math.round(camera.z);
     if (!this.tuftsAt || Math.abs(cx - this.tuftsAt[0]) + Math.abs(cz - this.tuftsAt[1]) > 1) {
       this.tuftsAt = [cx, cz];
@@ -8940,7 +9248,7 @@ class WorldView {
           const t = this.tufts[count] || (this.tufts[count] = { matrix: new Float32Array(16), x: 0, y: 0, z: 0, mesh: '' }), stray = crop && crop !== 'wheat' ? 0.25 : 1;
           t.mesh = crop || 'tuft';
           t.x = x + (a - 0.5) * stray;
-          t.y = crop ? 0 : height / 100;
+          t.y = (crop ? 0 : height / 100) + rise(x, z);
           t.z = z + (b - 0.5) * stray;
           const s = crop ? 0.85 + c * 0.3 : 0.8 + c * 0.75;
           mat4.compose(t.matrix, t.x, t.y, t.z, a * 6.28, 0, 0, s, s * (crop ? 0.9 + b * 0.2 : 0.7 + b * 0.5), s);
@@ -8972,7 +9280,7 @@ class WorldView {
       const pole = signal.pole;
       if (pole.hidden) continue;
       const dx = pole.x - camera.x, dz = pole.z - camera.z;
-      if (dx * dx + dz * dz > 170 * 170 || !r.isVisible(pole.x, 3, pole.z, 7)) continue;
+      if (dx * dx + dz * dz > 170 * 170 || !r.isVisible(pole.x, pole.y + 3, pole.z, 7)) continue;
       const state = signalState(signal.node, time);
       const lit = state.axis === signal.axis ? (state.amber ? 1 : 2) : 0;
       signal.bulbs.forEach((bulb, i) => {
@@ -9011,14 +9319,15 @@ class WorldView {
       for (let i = 0; i < CARS; i++) {
         const at = railAt(s + (1 - i) * CAR_LENGTH), before = railAt(place(k, env.time - 1 / 60).s + (1 - i) * CAR_LENGTH), d = Math.hypot(at.x - camera.x, at.z - camera.z);
         if (d > Math.min(620, r.quality.distance)) continue;
-        // The last car is a first one facing backwards.
-        mat4.compose(this.scratch, at.x, RAIL_Y, at.z, at.yaw + (i === CARS - 1 ? Math.PI : 0));
+        // The last car is a first one facing backwards. The line follows the land, up and down.
+        const back = i === CARS - 1, fx = Math.sin(at.yaw) * 4, fz = Math.cos(at.yaw) * 4, front = rise(at.x + fx, at.z + fz), rear = rise(at.x - fx, at.z - fz), y = RAIL_Y + (front + rear) / 2, climb = Math.atan2(front - rear, 8);
+        mat4.compose(this.scratch, at.x, y, at.z, at.yaw + (back ? Math.PI : 0), back ? climb : -climb);
         r.motion[0] = at.x - before.x;
         r.motion[1] = 0;
         r.motion[2] = at.z - before.z;
-        const seen = r.isVisible(at.x, RAIL_Y + 1.5, at.z, 7);
+        const seen = r.isVisible(at.x, y + 1.5, at.z, 7);
         r.draw(this.railCars[i === 1 ? 1 : 0], this.scratch, null, MOVING, seen, d < 90);
-        if (env.night > 0.2 && d < 110) r.addLight(at.x, RAIL_Y + 1.6, at.z, 11, 7 * env.night, 6 * env.night, 4.4 * env.night);
+        if (env.night > 0.2 && d < 110) r.addLight(at.x, y + 1.6, at.z, 11, 7 * env.night, 6 * env.night, 4.4 * env.night);
       }
     }
     r.motion.fill(0);
@@ -9167,9 +9476,10 @@ class WorldView {
         this.job = { cell: best, builder: new MeshBuilder(4096), next: 0 };
       }
       const job = this.job, { specs } = job.cell;
-      buildFacade(job.builder, specs[job.next++]);
+      const spec = specs[job.next++];
+      job.builder.mark(spec.level || null, () => buildFacade(job.builder, spec));
       if (job.next < specs.length) continue;
-      job.cell.detail = this.renderer.createMesh(job.builder.build());
+      job.cell.detail = this.renderer.createMesh(drape(job.builder.build()));
       this.job = null;
     } while (performance.now() < stop);
   }
@@ -9206,6 +9516,7 @@ const __m_sim_glass_js = (() => {
 // cracks. Here it is worked out which pane was hit, how much of it goes, and when it is mended.
 
 const { glassAt, frameOf, SQUARE } = __m_world_facades_js;
+const { raised, lowered } = __m_world_lay_js;
 
 const MOST = 24; // breaks at a time; the renderer has room for as many
 const HOLE = 0.05; // metres, what a bullet leaves
@@ -9218,12 +9529,13 @@ function wallAt(world, x, y, z) {
   let best = null, bestD = 0.7;
   for (const i of new Set([Math.floor((x - 1) / SQUARE), Math.floor((x + 1) / SQUARE)])) for (const j of new Set([Math.floor((z - 1) / SQUARE), Math.floor((z + 1) / SQUARE)])) {
     for (const spec of near.get(i + ',' + j) || []) {
-      if (y < spec.y0 || y > spec.y1) continue;
+      const built = lowered(x, y, z, spec.level); // walls are described as they were built, on level land
+      if (built < spec.y0 || built > spec.y1) continue;
       const tx = spec.x1 - spec.x0, tz = spec.z1 - spec.z0, len = Math.hypot(tx, tz);
       const dx = x - spec.x0, dz = z - spec.z0, u = (dx * tx + dz * tz) / len, d = Math.abs(dx * tz - dz * tx) / len;
       if (u < 0 || u > len || d > bestD) continue;
       bestD = d;
-      best = { spec, u, v: y - spec.y0, len };
+      best = { spec, u, v: built - spec.y0, len };
     }
   }
   if (!best) return null;
@@ -9243,8 +9555,8 @@ function strikeGlass(world, x, y, z, heavy, source = null) {
   const wide = pane.u1 - pane.u0, high = pane.v1 - pane.v0;
   // A pane that goes, goes round its middle, but nearer to where it was hit.
   const u = gone ? wall.u + ((pane.u0 + pane.u1) / 2 - wall.u) * 0.7 : wall.u, v = gone ? wall.v + ((pane.v0 + pane.v1) / 2 - wall.v) * 0.6 : wall.v;
-  const [bx, by, bz] = frameOf(spec).p(u, v, 0);
-  const b = { key, gone, x: bx, y: by, z: bz, nx: wall.nx, nz: wall.nz, r: gone ? Math.max(0.35, Math.hypot(wide, high) * 0.38) : HOLE, wide, foot: spec.y0, low: spec.y0 + pane.v0, shop: pane.shop, since: world.time, alarm: gone && pane.shop && !list.some((q) => q.alarm > 0) ? 16 : 0 };
+  const [bx, level, bz] = frameOf(spec).p(u, v, 0), up = raised(bx, level, bz, spec.level), by = level + up;
+  const b = { key, gone, x: bx, y: by, z: bz, nx: wall.nx, nz: wall.nz, r: gone ? Math.max(0.35, Math.hypot(wide, high) * 0.38) : HOLE, wide, foot: spec.y0 + raised(bx, spec.y0, bz, spec.level), low: spec.y0 + pane.v0 + raised(bx, spec.y0 + pane.v0, bz, spec.level), shop: pane.shop, since: world.time, alarm: gone && pane.shop && !list.some((q) => q.alarm > 0) ? 16 : 0 };
   if (list.length >= MOST) {
     const old = list.findIndex((q) => !world.inView(q.x, q.z));
     list.splice(Math.max(0, old), 1);
@@ -9708,6 +10020,7 @@ const { strikeGlass } = __m_sim_glass_js;
 const { VEHICLES } = __m_sim_vehicleDefs_js;
 const { obb, collideObb, collideObbCircle, aabbAsObb } = __m_sim_collision_js;
 const { groundHeight, surfaceAt, isWater, waterLevelAt } = __m_world_terrain_js;
+const { topAt } = __m_world_lay_js;
 const { clamp, damp, approach, wrapAngle, lerp } = __m_core_math_js;
 const { hex } = __m_core_util_js;
 const { BREAKABLE, ANCHORED, FENCES } = __m_gfx_models_props_js;
@@ -10349,14 +10662,15 @@ function stepHelicopter(v, dt, world) {
   // Buildings and masts.
   const box = obb(v.x, v.z, v.yaw, 2.6, 1.5, scratch);
   world.colliders.query(v.x, v.z, 4, (c) => {
-    if (c.top < v.y + 0.2 || c.tag === 'pole') return;
+    const top = topAt(c, v.x, v.z);
+    if (top < v.y + 0.2 || c.tag === 'pole') return;
     const hit = c.kind === 'circle'
       ? collideObbCircle(box, c.x, c.z, c.r)
       : collideObb(box, aabbAsObb(c.minX, c.minZ, c.maxX, c.maxZ, boxScratch));
     if (!hit) return;
     // Settling onto a roof counts as landing, not crashing.
-    if (v.y > c.top - 0.9) {
-      v.y = c.top;
+    if (v.y > top - 0.9) {
+      v.y = top;
       v.vy = 0;
       v.onGround = true;
       return;
@@ -14017,6 +14331,7 @@ const __m_sim_actor_js = (() => {
 // People on foot: movement, swimming, falling, getting hit by cars, and damage.
 
 const { groundHeight, isWater, waterLevelAt } = __m_world_terrain_js;
+const { topAt } = __m_world_lay_js;
 const { pushCircle, pointInObb } = __m_sim_collision_js;
 const { vehicleObb, speedOf } = __m_sim_vehicle_js;
 const { clamp, damp, dampAngle, smoothstep, yawTo } = __m_core_math_js;
@@ -14156,15 +14471,17 @@ function stepActor(a, dt, world) {
 
   // Static colliders: anything higher than a step pushes back.
   if (a.ai?.type !== 'sit') world.colliders.query(a.x, a.z, RADIUS + 0.05, (c) => {
-    if (c.top < a.y + 0.55 || c.base > a.y + 1.7) return;
+    if (topAt(c, a.x, a.z) < a.y + 0.55 || c.base > a.y + 1.7) return;
     pushCircle(a, RADIUS, c);
   });
 
   let floor = groundHeight(a.x, a.z);
   // Stand on top of low obstacles and roofs that were landed on.
   world.colliders.query(a.x, a.z, RADIUS, (c) => {
-    if (c.tag === 'pole' || c.top > a.y + 0.55 || c.top <= floor) return;
-    if (a.x > c.minX && a.x < c.maxX && a.z > c.minZ && a.z < c.maxZ) floor = c.top;
+    if (c.tag === 'pole') return;
+    const top = topAt(c, a.x, a.z);
+    if (top > a.y + 0.55 || top <= floor) return;
+    if (a.x > c.minX && a.x < c.maxX && a.z > c.minZ && a.z < c.maxZ) floor = top;
   });
 
   if (a.swimming) {
@@ -16201,7 +16518,7 @@ class AmbientView {
   /** Two dozen street cats, each with a corner of its own beside a bin, a crate or a bench. */
   colony(city) {
     const rng = makeRng(909), cats = [];
-    const corners = city.props.filter((q) => ['trash', 'bin', 'crate', 'planter', 'bench'].includes(q.type) && q.y < 0.5 && q.x > -640 && q.x < 460);
+    const corners = city.props.filter((q) => ['trash', 'bin', 'crate', 'planter', 'bench'].includes(q.type) && q.y - groundHeight(q.x, q.z) < 0.3 && q.x > -640 && q.x < 460);
     for (let i = 0; i < 900 && cats.length < 24; i++) {
       const q = rng.pick(corners), a = rng() * 6.28, x = q.x + Math.sin(a) * 1.1, z = q.z + Math.cos(a) * 1.1;
       let clear = !roadAt(x, z) && !cats.some((c) => (c.home[0] - x) ** 2 + (c.home[1] - z) ** 2 < 70 * 70);
@@ -17615,6 +17932,7 @@ const __m_world_buildings_js = (() => {
 
 const { M, facade, signPanel, TINTS } = __m_world_materials_js;
 const { makeRng } = __m_core_util_js;
+const { footing } = __m_world_lay_js;
 
 const FLOOR = 3.2;
 const GROUND_FLOOR = 4.4;
@@ -18107,7 +18425,14 @@ function house(ctx, r, rng, front, garage = null) {
   colliders.addBox(r.x0, r.z0, r.x1, r.z1, top + rise, -10, 'building');
 
   if (!garage) return;
-  const shed = sides(garage);
+  // The garage stands on its own bit of the slope, at the end of the drive.
+  const level = footing(garage, 0.35, 0.12), from = colliders.all.length;
+  near.mark(level, () => far.mark(level, () => garageOf(ctx, garage, front, yaw, wall, trim, rng)));
+  for (let k = from; k < colliders.all.length; k++) colliders.all[k].level = level;
+}
+
+function garageOf(ctx, garage, front, yaw, wall, trim, rng) {
+  const { near, far, colliders } = ctx, shed = sides(garage);
   for (const b of [near, far]) {
     walls(b, garage, 0, 2.75, wall);
     b.box((garage.x0 + garage.x1) / 2, 2.75, (garage.z0 + garage.z1) / 2, garage.x1 - garage.x0 + 0.4, 0.2, garage.z1 - garage.z0 + 0.4, trim, { top: M.roofGravel });
@@ -18601,7 +18926,7 @@ function dressBlank(city, rng, { b, decals, point, length, yaw, floors, nx, nz }
 
 function blankWalls(city, rng) {
   const own = makeRng(4417);
-  for (const { side, floors } of city.blanks) {
+  for (const { side, floors, level = null } of city.blanks) {
     const [x0, z0, x1, z1, nx, nz] = side;
     const length = Math.hypot(x1 - x0, z1 - z0);
     if (length < 6) continue;
@@ -18609,8 +18934,12 @@ function blankWalls(city, rng) {
     const yaw = Math.atan2(nx, nz);
     const point = (s, out) => [x0 + ux * s + nx * out, z0 + uz * s + nz * out];
     const { near: b, decals } = city.chunk((x0 + x1) / 2, (z0 + z1) / 2);
-    const painted = dressBlank(city, own, { b, decals, point, length, yaw, floors, nx, nz });
+    let painted = false;
+    b.mark(level, () => decals.mark(level, () => {
+      painted = dressBlank(city, own, { b, decals, point, length, yaw, floors, nx, nz });
+    }));
     const roll = painted ? rng() * 0 + 1 : rng(); // a painted wall takes no posters
+    b.mark(level, () => decals.mark(level, () => {
     if (roll < 0.26) {
       const s = rng.range(2, length - 2);
       const [x, z] = point(s, 0.035);
@@ -18635,6 +18964,7 @@ function blankWalls(city, rng) {
         b.quad2([px, height - h, pz], [qx, height - h, qz], [qx, height - 0.04, qz], [px, height - 0.04, pz], cloth);
       }
     }
+    }));
   }
 }
 
@@ -18654,7 +18984,7 @@ function billboard(city, x, base, z, yaw, width, legs, rng) {
 }
 
 function billboards(city, rng) {
-  for (const { rect, top, front } of city.roofs) {
+  for (const { rect, top, front, level = null } of city.roofs) {
     if (!rng.chance(0.2)) continue;
     const w = rect.x1 - rect.x0, d = rect.z1 - rect.z0;
     const [x, z, yaw] = {
@@ -18665,7 +18995,8 @@ function billboards(city, rng) {
     }[front];
     const room = front === 's' || front === 'n' ? w : d;
     if (room < 8) continue;
-    billboard(city, x, top, z, yaw, Math.min(7.6, room - 1.5), 1.5, rng);
+    const chunk = city.chunk(x, z);
+    chunk.near.mark(level, () => chunk.far.mark(level, () => billboard(city, x, top, z, yaw, Math.min(7.6, room - 1.5), 1.5, rng)));
   }
   // Hoardings beside the two outer highways.
   for (let z = -560; z < 560; z += 150) {
@@ -21597,6 +21928,8 @@ const { farmland, inField, layFields, southland } = __m_world_countryside_js;
 const { clearOfCircuit, raceTrack } = __m_world_circuit_js;
 const { fillSquares } = __m_world_squares_js;
 const { plantFar } = __m_world_groves_js;
+const { buildLevel, rise, raised, footing } = __m_world_lay_js;
+const { drape } = __m_world_drape_js;
 const { findDoors } = __m_world_doors_js;
 const { buildFacade, wallIndex } = __m_world_facades_js;
 const { L } = __m_gfx_layers_js;
@@ -21632,6 +21965,7 @@ class CityBuilder {
     this.houseDoors = [];
     this.stops = []; // bus stops, where their shelters are
     this.blanks = [];
+    this.footings = []; // of the buildings on sloping land
     this.roofs = [];
     this.seats = [];
     this.squares = [];
@@ -21672,6 +22006,26 @@ class CityBuilder {
       near: c.near, far: c.far, facades: c.facades, colliders: this.colliders, lights: this.lights,
       fronts: this.fronts, blanks: this.blanks, roofs: this.roofs, lifts: this.lifts, doors: this.houseDoors,
     };
+  }
+
+  /**
+   * Puts up a building on `r` so that it stands level, also where the land does not (see `footing` in
+   * lay.js). Whatever `make` adds to it is part of it.
+   */
+  upright(r, make, foot, clear) {
+    const ctx = this.ctx((r.x0 + r.x1) / 2, (r.z0 + r.z1) / 2), level = footing(r, foot, clear);
+    const lists = [ctx.facades, this.colliders.all, this.blanks, this.roofs, this.lifts, this.lights], from = lists.map((l) => l.length);
+    ctx.near.mark(level, () => ctx.far.mark(level, () => make(ctx, r)));
+    if (!level) return;
+    lists.forEach((list, i) => {
+      for (let k = from[i]; k < list.length; k++) if (list[k].level === undefined) list[k].level = level;
+    });
+    this.footings.push({ r, level });
+  }
+
+  /** How the building stands that is at a point, or right beside it. */
+  levelAt(x, z) {
+    return this.footings.find(({ r }) => x > r.x0 - 1.5 && x < r.x1 + 1.5 && z > r.z0 - 1.5 && z < r.z1 + 1.5)?.level || null;
   }
 
   /** Adds the same geometry to both levels of detail. */
@@ -22104,7 +22458,7 @@ class CityBuilder {
       const z0 = index < 2 ? cell.z0 + 1 : cell.z1 - 1 - sd;
       const r = rect(x0, z0, x0 + sw, z0 + sd);
       const height = 22 + glow * rng.range(45, 95) + rng.range(0, 14);
-      tower(this.ctx(x0 + sw / 2, z0 + sd / 2), r, rng, height);
+      this.upright(r, (ctx) => tower(ctx, r, rng, height));
     });
     for (let i = 0; i < 6; i++) {
       const x = mx + rng.range(-1.6, 1.6), z = rng.range(lot.z0 + 3, lot.z1 - 3);
@@ -22137,7 +22491,7 @@ class CityBuilder {
         const w = to - s - want < 10 ? to - s : want;
         const r = make(s, s + w);
         if (this.isFree(r)) {
-          if (rng.chance(0.9)) apartment(this.ctx((r.x0 + r.x1) / 2, (r.z0 + r.z1) / 2), r, rng, front, rng.int(2, 5));
+          if (rng.chance(0.9)) this.upright(r, (ctx) => apartment(ctx, r, rng, front, rng.int(2, 5)));
           else this.prop('treeA', (r.x0 + r.x1) / 2, (r.z0 + r.z1) / 2);
         }
         s += w + 0.02;
@@ -22192,7 +22546,7 @@ class CityBuilder {
     const shedZ = edge - dir * 11;
     const garage = rect(driveX - 1.9, Math.min(shedZ, shedZ - dir * 5.4), driveX + 1.9, Math.max(shedZ, shedZ - dir * 5.4));
     const hasGarage = !overlaps(garage, rect(r.x0 - 0.4, r.z0, r.x1 + 0.4, r.z1)) && rng.chance(0.65);
-    house(this.ctx(cx, cz), r, rng, front, hasGarage ? garage : null);
+    this.upright(r, (ctx) => house(ctx, r, rng, front, hasGarage ? garage : null), 0.4, 0.1);
     const b = this.near(cx, cz);
     const za = Math.min(edge, edge - dir * 11), zb = Math.max(edge, edge - dir * 11);
     this.path(driveX - 1.8, za, driveX + 1.8, zb, CURB + 0.012, M.concrete);
@@ -22233,11 +22587,11 @@ class CityBuilder {
     this.slab(block, M.asphalt);
     const mz = (lot.z0 + lot.z1) / 2, mx = (lot.x0 + lot.x1) / 2;
     const halves = [rect(lot.x0 + 2, lot.z0 + 1, mx - 5, mz - 9), rect(mx + 5, lot.z0 + 1, lot.x1 - 2, mz - 9)];
-    for (const r of halves) if (this.isFree(r)) warehouse(this.ctx((r.x0 + r.x1) / 2, (r.z0 + r.z1) / 2), r, rng, 'n');
+    for (const r of halves) if (this.isFree(r)) this.upright(r, (ctx) => warehouse(ctx, r, rng, 'n'));
     const south = rect(lot.x0 + 2, mz + 9, lot.x1 - 24, lot.z1 - 1);
     // Every third block refines something instead of storing it.
     if (this.isFree(south) && (block.i + block.j) % 3 === 1) tankFarm(this, rng, south);
-    else if (this.isFree(south)) warehouse(this.ctx((south.x0 + south.x1) / 2, (south.z0 + south.z1) / 2), south, rng, 's');
+    else if (this.isFree(south)) this.upright(south, (ctx) => warehouse(ctx, south, rng, 's'));
     for (let i = 0; i < 3; i++) this.containerStack(lot.x1 - 17 + i * 6, lot.z1 - 9, 0, rng.int(1, 3));
     for (let i = 0; i < 10; i++) {
       const x = rng.range(lot.x0 + 3, lot.x1 - 3), z = rng.range(mz - 7, mz + 7);
@@ -22389,7 +22743,7 @@ class CityBuilder {
         const want = rng.int(6, 8) * 3.2;
         const len = lot.z1 - z - want < 15 ? lot.z1 - z : want;
         const r = rect(x0, z, x1, z + len);
-        if (this.isFree(r)) make(this.ctx((x0 + x1) / 2, z + len / 2), r, front);
+        if (this.isFree(r)) this.upright(r, (ctx) => make(ctx, r, front));
         z += len + (rng.chance(0.5) ? 0.02 : 4);
       }
     };
@@ -22419,7 +22773,7 @@ class CityBuilder {
     const { rng } = this;
     const place = (r, fn) => {
       this.reserved.push(rect(r.x0 - 2.5, r.z0 - 2.5, r.x1 + 2.5, r.z1 + 2.5));
-      fn(this.ctx((r.x0 + r.x1) / 2, (r.z0 + r.z1) / 2), r);
+      this.upright(r, fn);
     };
     const reserve = (r) => this.reserved.push(r);
 
@@ -23083,11 +23437,11 @@ function facadeCells(facades) {
   const builder = new MeshBuilder(4096);
   const cells = [...groups.values()].map((specs) => {
     const first = builder.indexCount;
-    for (const spec of specs) buildFacade(builder, spec, true);
+    for (const spec of specs) builder.mark(spec.level || null, () => buildFacade(builder, spec, true));
     const xs = specs.flatMap((s) => [s.x0, s.x1]), zs = specs.flatMap((s) => [s.z0, s.z1]);
     return { specs, first, count: builder.indexCount - first, x0: Math.min(...xs), z0: Math.min(...zs), x1: Math.max(...xs), z1: Math.max(...zs) };
   });
-  return { walls: builder.finish(), cells };
+  return { walls: drape(builder.finish(), false), cells };
 }
 
 /** Service vehicles wait where one would look for them. */
@@ -23100,8 +23454,11 @@ function stands(parked) {
 }
 
 /** One of the towers downtown has a bank at its foot: a name, a gilded porch and cash machines. */
+const bankDoor = (doors) => doors.all.filter((q) => q.kind === 'lobby').sort((a, b) => Math.hypot(a.x - 30, a.z + 80) - Math.hypot(b.x - 30, b.z + 80))[0];
+const clubDoor = (doors) => doors.all.filter((q) => q.kind === 'warehouse').sort((a, b) => Math.hypot(a.x + 90, a.z + 330) - Math.hypot(b.x + 90, b.z + 330))[0];
+
 function openBank(city, doors) {
-  const d = doors.all.filter((q) => q.kind === 'lobby').sort((a, b) => Math.hypot(a.x - 30, a.z + 80) - Math.hypot(b.x - 30, b.z + 80))[0];
+  const d = bankDoor(doors);
   if (!d) return null;
   Object.assign(d, { kind: 'bank', name: 'בנק המפרץ' });
   const yaw = Math.atan2(d.nx, d.nz), b = city.near(d.x, d.z), y = groundHeight(d.x + d.nx, d.z + d.nz), at = (u, v) => [d.x + d.nz * u + d.nx * v, d.z - d.nx * u + d.nz * v], gold = facade.paint('#d9b04a', 0.25), dark = facade.paint('#1d2b3a', 0.35);
@@ -23129,7 +23486,7 @@ function openBank(city, doors) {
 
 /** One of the warehouses nearest to the old town is a club: a door in a frame of neon, a rope and a queue. */
 function openClub(city, doors) {
-  const d = doors.all.filter((q) => q.kind === 'warehouse').sort((a, b) => Math.hypot(a.x + 90, a.z + 330) - Math.hypot(b.x + 90, b.z + 330))[0];
+  const d = clubDoor(doors);
   if (!d) return null;
   Object.assign(d, { kind: 'club', name: 'מועדון סטטיק' });
   const yaw = Math.atan2(d.nx, d.nz), b = city.near(d.x, d.z), y = groundHeight(d.x + d.nx, d.z + d.nz), pink = facade.neon('#ff3d8b', 0.95), blue = facade.neon('#38d6ff', 0.95), violet = facade.neon('#b45cff', 0.9), dark = facade.paint('#14121a', 0.5);
@@ -23161,21 +23518,58 @@ function openClub(city, doors) {
   return d;
 }
 
+/** Everything in the city that knows how high it is learns how high the land under it has risen. */
+function raise(city) {
+  const up = (o) => {
+    if (o && o.y !== undefined) o.y += raised(o.x, o.y, o.z, o.level);
+  };
+  for (const list of [city.lights, city.props, city.seats, city.smoke || [], city.hoops || []]) list.forEach(up);
+  for (const s of city.signals) s.bulbs.forEach(up);
+  for (const s of city.monorail || []) up(s.platform);
+  for (const l of city.lifts) l.top += raised(l.px, l.top, l.pz, l.level);
+  for (const c of city.colliders.all) {
+    // As a whole, by the land under its middle; how much that is stays known (see `topAt`).
+    c.lift = c.level ? c.level.up : rise((c.minX + c.maxX) / 2, (c.minZ + c.maxZ) / 2);
+    c.top += c.lift;
+    c.base += c.lift;
+  }
+}
+
 function generateCity(seed = 1973) {
+  buildLevel(true);
+  try {
+    return layOut(seed);
+  } finally {
+    buildLevel(false);
+  }
+}
+
+function layOut(seed) {
   signs.length = 0;
   const city = new CityBuilder(seed).build();
   const facades = [...city.chunks.values()].flatMap((c) => c.facades);
   const doors = findDoors(city, facades, signs, [...city.houseDoors, { x: 206, z: 87.8, nx: 0, nz: 1, kind: 'clinic' },
     { x: -152, z: -152.2, nx: 0, nz: 1, kind: 'police', own: true }, { x: 90, z: -44, nx: 0, nz: 1, kind: 'cityhall', own: true }]);
-  const bank = openBank(city, doors), club = openClub(city, doors);
+  let bank, club;
+  // What is put up at a door later on belongs to the building as well.
+  const at = (d, open) => {
+    const level = d ? city.levelAt(d.x, d.z) : null, from = [city.colliders.all.length, city.lights.length];
+    let done = null;
+    city.near(d?.x || 0, d?.z || 0).mark(level, () => (done = open()));
+    if (level) for (const [i, list] of [city.colliders.all, city.lights].entries()) for (let k = from[i]; k < list.length; k++) list[k].level = level;
+    return done;
+  };
+  bank = at(bankDoor(doors), () => openBank(city, doors));
+  club = at(clubDoor(doors), () => openClub(city, doors));
   plantFar(city);
   const chunks = [];
   for (const c of city.chunks.values()) {
-    const [near, far, flat, decals] = [c.near, c.far, c.flat, c.decals].map((b, i) => (b.empty ? null : i ? b.finish() : partition(b.finish(), 24)));
+    const [near, far, flat, decals] = [c.near, c.far, c.flat, c.decals].map((b, i) => (b.empty ? null : i ? drape(b.finish()) : partition(drape(b.finish()), 24)));
     const { walls, cells } = facadeCells(c.facades);
     if (near || flat || far) chunks.push({ near, flat, decals, walls, cells, far, x: c.x, z: c.z, radius: CHUNK * 0.75 });
   }
   city.chunks.clear();
+  raise(city);
   return {
     chunks,
     colliders: city.colliders,
@@ -30051,6 +30445,7 @@ const __m_game_campaign3_js = (() => {
 // An encore: somebody jams the station from the roof of a tower. Up by the lift, down by parachute, and
 // away over the water on the ferry.
 
+const { rise, topAt } = __m_world_lay_js;
 const { BaseJump } = __m_game_basejump_js;
 const { FERRY_STOPS, ferryAt, ferryDue, TRIP } = __m_world_ferry_js;
 const { groundHeight } = __m_world_terrain_js;
@@ -30071,10 +30466,11 @@ function cabinet(world, lift) {
   for (const far of [4.5, 6, 3.4, 7.5]) for (const turn of [0, 0.5, -0.5, 1, -1, 1.5, -1.5]) {
     const a = Math.atan2(cx - lift.px, cz - lift.pz) + turn, x = lift.px + Math.sin(a) * far, z = lift.pz + Math.cos(a) * far;
     let free = Math.abs(x - cx) < (lift.x1 - lift.x0) / 2 - 6 && Math.abs(z - cz) < (lift.z1 - lift.z0) / 2 - 6;
+    const roof = lift.top + rise(x, z) - rise(lift.px, lift.pz); // it lies as the street below does
     world.colliders.query(x, z, 1.1, (c) => {
-      if (c.top > lift.top + 0.4) free = false;
+      if (topAt(c, x, z) > roof + 0.4) free = false;
     });
-    if (free) return { x, y: lift.top, z };
+    if (free) return { x, y: roof, z };
   }
   return { x: lift.px, y: lift.top, z: lift.pz };
 }
@@ -33503,6 +33899,7 @@ const { Golf } = __m_game_golf_js;
 const { DAMAGES, settle } = __m_sim_quarrels_js;
 const { balloonHeight, BALLOON_RIDE } = __m_gfx_skyView_js;
 const { place, railAt, wait, RAIL_Y, TRAINS } = __m_world_monorail_js;
+const { rise } = __m_world_lay_js;
 const { ferryAt, ferryDue, ferrySwell, FERRY_STOPS, UPPER } = __m_world_ferry_js;
 
 const REACH = 2.1;
@@ -33879,7 +34276,7 @@ class Interactions {
       if (rail.moved && rail.stop !== world.city.monorail[at.station]) host.toast('תחנת ' + world.city.monorail[at.station].name, 2.5);
       rail.stop = world.city.monorail[at.station];
     }
-    Object.assign(p, { x: on.x, y: RAIL_Y + 0.35, z: on.z, yaw: on.yaw, vx: 0, vy: 0, vz: 0 });
+    Object.assign(p, { x: on.x, y: RAIL_Y + 0.35 + rise(on.x, on.z), z: on.z, yaw: on.yaw, vx: 0, vy: 0, vz: 0 });
   }
 
   fish(spot) {
@@ -35428,6 +35825,7 @@ const __m_game_indoors_js = (() => {
 // Going through doors. The street, and any mission with it, is put on hold, a room is built, and the player is moved into
 // it; whoever works or shops there is made on the way in and forgotten on the way out.
 
+const { groundHeight } = __m_world_terrain_js;
 const { buildRoom } = __m_world_interiors_js;
 const { within, roleLook } = __m_sim_roles_js;
 const { randomLook, copLook } = __m_sim_looks_js;
@@ -35480,7 +35878,7 @@ class Indoors {
     const { world, roof } = this;
     if (roof && Math.hypot(p.x - roof.x, p.z - roof.z) < 2.2 && Math.abs(p.y - roof.y) < 1.5) return { x: p.x, z: p.z, label: 'מעלית למטה', run: () => this.down() };
     const door = world.city.doors.near(p.x, p.z, REACH);
-    if (!door || p.y > 1.6) return null;
+    if (!door || p.y - groundHeight(p.x, p.z) > 1.4) return null; // from the pavement, not from a roof above it
     const hours = HOURS[door.kind], open = !hours || within(world.env.hour % 24, hours);
     return { x: door.x, z: door.z, label: open ? `להיכנס · ${door.name}${this.host.business?.note(door) || ''}` : `${door.name} · סגור עד ${String(hours[0]).padStart(2, '0')}:00`, run: () => open && this.enter(door) };
   }
@@ -35949,6 +36347,7 @@ function newsMenu(game, back) {
     title: 'מה חדש',
     subtitle: 'בחירה בפריט שיש לו מקום מסמנת אותו במפה',
     items: [
+      { label: 'העיר כבר לא שטוחה', hint: 'שכונת הווילות יושבת על גבעה, וגם המרכז והדרום', action: go(-340, 60) },
       { label: 'המוסכים של השכנים', hint: 'בקצה החניה של הבתים. לכולם יש דלת, ומישהו שמשתמש בכלים' },
       { label: 'גדרות נשברות', hint: 'במהירות עוברים דרכן, והקרשים עפים' },
       { label: 'קורקינטים ומדחנים', hint: 'וגם פחים, מיטות שיזוף ותיבות דואר חדשים' },
@@ -38996,6 +39395,12 @@ async function boot() {
       // its turn came: better to look again at the next tick.
       if (renderer.ready() && cadence.due(now, !renderer.fences.length)) game.frame(now);
     } catch (error) {
+      // No room for its pictures, or no card any more: that passes, and starting afresh mends it.
+      if (renderer.gl.isContextLost() || /Framebuffer|allocation/.test(error?.message)) {
+        console.error(error);
+        recover(new Event('lost'));
+        return;
+      }
       broken = true;
       fail(error);
       return;
