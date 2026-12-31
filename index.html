@@ -68,6 +68,11 @@ button:focus-visible { outline: 2px solid var(--teal); outline-offset: 2px; }
 .ledger { display: flex; align-items: baseline; gap: 12px; }
 #clock { font: 600 15px var(--digits); color: var(--muted); font-variant-numeric: tabular-nums; }
 #money { font: 700 34px var(--digits); color: var(--green); font-variant-numeric: tabular-nums; letter-spacing: 0.01em; }
+.purse { display: flex; gap: 12px; justify-content: flex-end; font: 600 15px var(--digits); font-variant-numeric: tabular-nums; }
+.purse i { font-style: normal; }
+#dirty { color: #ff8f6b; }
+#dirty::before { content: "◆ "; font-size: 11px; }
+#kits { color: #ff7a88; }
 #stars { display: flex; gap: 3px; min-height: 26px; }
 #stars .star { width: 26px; height: 25px; fill: rgba(12, 10, 22, 0.55); stroke: rgba(255, 255, 255, 0.55); stroke-width: 1.4; }
 #stars .star.on { fill: var(--amber); stroke: #fff3cf; filter: drop-shadow(0 0 6px rgba(255, 194, 61, 0.8)); }
@@ -313,6 +318,7 @@ button:focus-visible { outline: 2px solid var(--teal); outline-offset: 2px; }
       <span id="weaponName"></span>
     </div>
     <div class="ledger"><span id="clock"></span><b id="money"></b></div>
+    <div class="purse"><i id="kits" title="ערכות עזרה ראשונה" hidden></i><i id="dirty" title="שטרות מסומנים" hidden></i></div>
     <div id="stars" aria-label="כוכבי מבוקש"></div>
     <div id="arrest" hidden><span>מעצר</span><div class="bar"><i id="arrestBar"></i></div></div>
   </div>
@@ -24342,6 +24348,7 @@ const BINDINGS = {
   crouch: ['KeyC'],
   horn: ['KeyH'],
   job: ['KeyG'],
+  heal: ['KeyB'],
   view: ['KeyV'],
   phone: ['KeyT'],
   map: ['KeyM'],
@@ -25405,7 +25412,16 @@ const DEFAULT_SETTINGS = {
 function defaultSave() {
   return {
     version: 1,
-    money: 150,
+    money: 150, // in the pocket
+    bank: 0, // safe
+    dirty: 0, // marked notes from robberies
+    kits: 1, // for first aid
+    seized: null, // what the police took at the last arrest
+    stash: {}, // weapons on the shelf of a hideout
+    homes: [], // hideouts that are the player's
+    upgrades: {}, // of the businesses: { id: { security, gear, staff } }
+    crew: {}, // hired for the next robbery: { role: tier }
+    intel: [], // and what is known about the place
     health: 200,
     armor: 0,
     weapon: 'fist',
@@ -33421,7 +33437,7 @@ const { createVehicle } = __m_sim_vehicle_js;
 const { lane } = __m_game_events_js;
 
 const PRICES = { compact: 3500, sedan: 5200, van: 6000, pickup: 6800, bike: 7500, suv: 8200, tractor: 9000, muscle: 14000, sports: 22000, super: 48000 };
-const GARAGE_SIZE = 6;
+const GARAGE_SIZE = 6; // and more with every hideout: see Cars.size
 /** What can be done to an engine, the brakes and tyres, the bodywork; three steps of each, and nitrous once. */
 const PARTS = {
   engine: { name: 'מנוע', steps: 3, cost: 0.09, least: 600, hint: 'תאוצה ומהירות מרבית' },
@@ -33457,6 +33473,11 @@ class Cars {
 
   get owned() {
     return this.host.save.owned;
+  }
+
+  /** How many there is room for. */
+  get size() {
+    return GARAGE_SIZE + (this.host.economy?.room || 0);
   }
 
   /** The record of the vehicle the player is in, if it is theirs. */
@@ -33619,6 +33640,7 @@ class Complaints {
         { label: 'שם', field: { value: form.name, placeholder: 'אפשר להשאיר ריק', max: 24, input: (text) => { form.name = text; } } },
         { label: 'פירוט', field: { value: form.details, placeholder: 'ספר במילים שלך', max: 160, long: true, input: (text) => { form.details = text; } } },
         { label: 'להגיש את התלונה', primary: true, disabled: Boolean(this.open), action: () => { back(); officer(this.file()); } },
+        game.save.seized && { label: 'לפדות ציוד שהוחרם במעצר', value: '$' + game.economy.ransom.toLocaleString('en-US'), disabled: !game.economy.canRedeem, action: () => { if (game.economy.redeem()) { game.persist(); back(); officer('תחתום פה, פה ופה. ושלא נתראה.'); } } },
         { label: 'לבטל', action: back },
       ],
       back,
@@ -34011,7 +34033,12 @@ class Business {
 
   /** Dollars an hour from everything owned. */
   get wage() {
-    return this.places.reduce((sum, q) => sum + (this.has(q) ? q.wage : 0), 0);
+    return this.places.reduce((sum, q) => sum + (this.has(q) ? this.worth(q) : 0), 0);
+  }
+
+  /** Dollars an hour from one place, with whatever has been put into it. */
+  worth(place) {
+    return this.host.economy ? this.host.economy.wage(place) : place.wage;
   }
 
   /** What to say on the door of a place, or nothing. */
@@ -34024,7 +34051,7 @@ class Business {
   offer(door) {
     const place = this.at(door);
     if (!place) return null;
-    if (this.has(place)) return { label: `העסק שלך · ${formatMoney(place.wage)} לשעה`, run: () => this.host.toast(`כל העסקים יחד מכניסים ${formatMoney(this.wage)} לשעת משחק`, 3) };
+    if (this.has(place)) return { label: `לנהל את העסק · ${formatMoney(this.worth(place))} לשעה`, run: () => this.host.manage(place) };
     return { label: `לקנות את המקום · ${formatMoney(place.price)}`, run: () => this.buy(place) };
   }
 
@@ -34048,9 +34075,10 @@ class Business {
     this.waited += passed;
     if (this.waited < PAYDAY) return;
     this.waited -= PAYDAY;
-    const sum = this.wage * PAYDAY;
-    this.host.earn(sum);
-    this.host.toast(`העסקים שלך הכניסו ${formatMoney(sum)}`, 2.6);
+    const { income, washed, robbed } = this.host.economy.payday(this.places.filter((q) => this.has(q)), PAYDAY);
+    const words = [income && `העסקים הכניסו ${formatMoney(income)} לבנק`, washed && `הולבנו ${formatMoney(washed)}`].filter(Boolean).join(' · ');
+    if (words) this.host.toast(words, 3);
+    if (robbed.length) this.host.say(robbed[0].door.name, `פרצו לנו בלילה ולקחו את הקופה. אולי כדאי להשקיע באבטחה?`);
   }
 }
 
@@ -34719,6 +34747,624 @@ class Golf {
 
 return { Golf };
 })();
+const __m_game_economy_js = (() => {
+// The player's money, and what it is for. Cash is what is carried: it can be lost. The bank is safe.
+// Marked notes come from robberies: no shop takes them, but crews, informers and bribes do, and a
+// business passes them off as its own takings, a little at a time.
+
+const { formatMoney } = __m_core_util_js;
+const { setWanted, clearWanted } = __m_sim_police_js;
+const { createVehicle, repair } = __m_sim_vehicle_js;
+const { WEAPONS } = __m_sim_combat_js;
+const { tune } = __m_game_cars_js;
+const { lane } = __m_game_events_js;
+
+const KIT = { price: 80, most: 5, heals: 0.6 };
+const LIGHT_VEST = { price: 90, armor: 50 };
+
+/** Who can be hired for a big robbery. Each tier: what they ask, their share of the takings, how likely they are to let one down. */
+const CREW = {
+  hacker: { name: 'האקר', does: 'מעכב את האזעקה ומקצר את הפריצה', tiers: [
+    { who: 'סטודנט עם מחשב נייד', price: 350, share: 0.04, fail: 0.3, alarm: 7, crack: 0.92 },
+    { who: '"צל", עובד לבד', price: 900, share: 0.08, fail: 0.13, alarm: 13, crack: 0.78 },
+    { who: 'מי שבנה את האזעקה', price: 2200, share: 0.12, fail: 0.03, alarm: 22, crack: 0.6 },
+  ] },
+  driver: { name: 'נהג מילוט', does: 'משאיר רכב מוכן מול הדלת', tiers: [
+    { who: 'בן דוד עם רישיון', price: 300, share: 0.03, fail: 0.3, car: 'sedan' },
+    { who: 'נהג מונית לשעבר', price: 850, share: 0.07, fail: 0.12, car: 'sports', parts: { engine: 1, grip: 1 } },
+    { who: 'אלופת מסלול המפרץ', price: 2000, share: 0.1, fail: 0.03, car: 'super', parts: { engine: 2, grip: 2, body: 2, nitro: 1 } },
+  ] },
+  shooter: { name: 'צלף', does: 'מנטרל שומרים כשהאזעקה פועלת', tiers: [
+    { who: 'שומר לילה שפוטר', price: 400, share: 0.04, fail: 0.28, guards: 1 },
+    { who: 'צייד מהגבעות', price: 950, share: 0.08, fail: 0.12, guards: 2 },
+    { who: '"הינשוף"', price: 2400, share: 0.12, fail: 0.02, guards: 9 },
+  ] },
+};
+/** What informers sell. Good for one robbery. */
+const INTEL = {
+  cameras: { name: 'מיקום המצלמות', price: 260, tells: 'עוד 5 שניות עד האזעקה' },
+  vault: { name: 'מתי מגיע משלוח המזומנים', price: 550, tells: 'בכספת יהיה יותר בחצי' },
+  exit: { name: 'דלת השירות', price: 420, tells: 'יוצאים ברחוב אחר, והמשטרה מחפשת במקום הלא נכון' },
+};
+
+/** Flats and stores to hide in: [id, name, price, room for how many more cars, kind of door, roughly where]. */
+const HIDEOUTS = [
+  ['loft', 'לופט במרכז העיר', 9500, 2, 'lobby', [10, 40]], ['depot', 'מחסן ליד הנמל', 12500, 5, 'warehouse', [-250, -450]],
+  ['seaside', 'דירה על הטיילת', 17000, 3, 'hotel', [410, -200]], ['villa', 'בית על הגבעה', 32000, 4, 'home', [-420, 120]],
+];
+
+/** What can be put into a business; three steps of each, as shares of what the place cost. */
+const UPGRADES = {
+  security: { name: 'אבטחה', costs: [0.08, 0.14, 0.22], hint: 'פחות פריצות: ', at: ['סיכון 22%', 'סיכון 12%', 'סיכון 5%', 'אין סיכון'] },
+  gear: { name: 'ציוד', costs: [0.15, 0.24, 0.36], hint: 'יותר הכנסה: ', at: ['בסיס', '+35%', '+70%', '+105%'] },
+  staff: { name: 'צוות', costs: [0.1, 0.18, 0.28], hint: 'הלבנה זולה יותר: ', at: ['עמלה 20%', 'עמלה 15%', 'עמלה 10%', 'עמלה 5%'] },
+};
+const BREAK_INS = [0.22, 0.12, 0.05, 0], FEES = [0.2, 0.15, 0.1, 0.05];
+const minus = (sum) => '\u2066−' + formatMoney(sum) + '\u2069'; // kept from left to right among Hebrew
+const BRIBES = [0, 300, 900, 2400];
+
+class Economy {
+  constructor(host) {
+    this.host = host;
+    this.hour = null;
+    this.bribed = 0; // how many times lately: each asks for more than the last
+    this.getaway = null; // what the crew has ready for when the robbery is over
+    const { all } = host.world.city.doors;
+    this.homes = [];
+    for (const [id, name, price, cars, kind, [x, z]] of HIDEOUTS) {
+      const door = all.filter((d) => d.kind === kind && !host.business?.at(d) && !this.homes.some((h) => h.door === d)).sort((a, b) => Math.hypot(a.x - x, a.z - z) - Math.hypot(b.x - x, b.z - z))[0];
+      if (door) this.homes.push({ id, name, price, cars, door, x: door.x + door.nx, z: door.z + door.nz });
+    }
+  }
+
+  get save() {
+    return this.host.save;
+  }
+
+  // ------------------------------------------------------------------ paying
+
+  /** Takes an honest sum from the cash. False, with a word about it, if there is not enough. */
+  spend(amount) {
+    const { save, host } = this;
+    if (save.money < amount) {
+      host.toast(save.money + save.bank >= amount ? 'אין לך מספיק מזומן. יש עוד בבנק' : 'אין לך מספיק כסף', 2.4);
+      host.audio.ui('deny');
+      return false;
+    }
+    save.money -= amount;
+    return true;
+  }
+
+  /** The same for those who do not mind marked notes: these go first. */
+  slip(amount) {
+    const { save } = this, marked = Math.min(save.dirty, amount);
+    if (!this.spend(amount - marked)) return false;
+    save.dirty -= marked;
+    return true;
+  }
+
+  canSlip(amount) {
+    return this.save.money + this.save.dirty >= amount;
+  }
+
+  /** A bill that has to be paid by whatever there is: cash first, or the bank first. Returns what was paid. */
+  bill(amount, bankFirst = false) {
+    const { save } = this;
+    let left = amount;
+    for (const purse of bankFirst ? ['bank', 'money'] : ['money', 'bank']) {
+      const part = Math.min(save[purse], left);
+      save[purse] -= part;
+      left -= part;
+    }
+    return amount - left;
+  }
+
+  /** Takings of a robbery. */
+  loot(amount) {
+    this.save.dirty += Math.round(amount);
+  }
+
+  deposit(amount) {
+    const { save } = this, sum = Math.min(save.money, amount);
+    save.money -= sum;
+    save.bank += sum;
+    return sum;
+  }
+
+  withdraw(amount) {
+    const { save } = this, sum = Math.min(save.bank, amount);
+    save.bank -= sum;
+    save.money += sum;
+    return sum;
+  }
+
+  // --------------------------------------------------------- death and arrest
+
+  /** What it costs to have been killed or caught with `stars`; the lines of the account. */
+  settle(kind, stars) {
+    const { save, host } = this, p = host.world.player, lines = [];
+    const lose = (purse, share, label) => {
+      const sum = Math.round(save[purse] * share);
+      save[purse] -= sum;
+      if (sum) lines.push([label, minus(sum)]);
+    };
+    if (kind === 'busted') {
+      lose('money', 0.2, 'קנס, חמישית מהמזומן שעליך');
+      lose('dirty', 1, 'שטרות מסומנים שהוחרמו');
+      const bail = this.bill(120 + 180 * stars);
+      if (bail) lines.push(['ערבות', minus(bail)]);
+      const guns = Object.entries(p.ammo).filter(([id]) => id !== 'fist');
+      if (guns.length) {
+        save.seized = Object.fromEntries(guns.map(([id, slot]) => [id, { ...slot }]));
+        lines.push(['ציוד שהוחרם', `${guns.length} · אפשר לפדות בתחנה`]);
+      }
+    } else {
+      lose('money', 0.12, 'נפל לך מהכיס בדרך');
+      lose('dirty', 0.35, 'שטרות מסומנים שאבדו');
+      const fee = this.bill(150);
+      if (fee) lines.push(['אשפוז', minus(fee)]);
+    }
+    if (save.bank) lines.push(['בבנק, לא נפגע', formatMoney(save.bank)]);
+    return lines;
+  }
+
+  /** What the police ask to give back what they took. */
+  get ransom() {
+    return Object.keys(this.save.seized || {}).reduce((sum, id) => sum + Math.round((WEAPONS[id].price || 200) * 0.35), 0);
+  }
+
+  /** The police take it out of the bank as well. */
+  get canRedeem() {
+    return this.save.money + this.save.bank >= this.ransom;
+  }
+
+  redeem() {
+    const { save, host } = this, p = host.world.player;
+    if (!save.seized || !this.canRedeem) return false;
+    this.bill(this.ransom);
+    this.merge(p.ammo, save.seized);
+    save.seized = null;
+    return true;
+  }
+
+  merge(into, from) {
+    for (const [id, slot] of Object.entries(from)) {
+      if (!into[id]) into[id] = { clip: 0, reserve: 0 };
+      if (!into[id].clip) into[id].clip = slot.clip;
+      else into[id].reserve += slot.clip;
+      into[id].reserve += slot.reserve;
+    }
+  }
+
+  // ---------------------------------------------------------- running costs
+
+  buyKit() {
+    const { save } = this;
+    if (save.kits >= KIT.most || !this.spend(KIT.price)) return false;
+    save.kits++;
+    return true;
+  }
+
+  useKit() {
+    const { save, host } = this, p = host.world.player;
+    if (p.dead) return;
+    if (!save.kits) host.toast('אין לך ערכת עזרה ראשונה. קונים במכולת ובחנות הנשק', 2.6);
+    else if (p.health >= p.maxHealth) host.toast('אתה בריא. שמור אותה למקרה הצורך', 2);
+    else {
+      save.kits--;
+      p.health = Math.min(p.maxHealth, p.health + p.maxHealth * KIT.heals);
+      host.toast(`חבשת את עצמך · נשארו ${save.kits}`, 2);
+      host.audio.jingle('cash');
+    }
+  }
+
+  /** What it would cost to have a star forgotten, or null when nobody would dare. */
+  get bribe() {
+    const { level } = this.host.world.wanted;
+    return BRIBES[level] ? Math.round((BRIBES[level] * (1 + this.bribed * 0.5)) / 10) * 10 : null;
+  }
+
+  payBribe() {
+    const { host } = this, { world } = host, price = this.bribe, { level } = world.wanted;
+    if (!price || !this.slip(price)) return;
+    this.bribed++;
+    if (world.rng() < 0.1) {
+      host.say('קול בטלפון', 'קיבלתי. אבל המשמרת שלי נגמרה לפני דקה, חבל.');
+      return;
+    }
+    if (level > 1) setWanted(world, level - 1);
+    else clearWanted(world, 'bribe');
+    host.say('קול בטלפון', level > 1 ? 'התיק שלך נעשה דק יותר. לא דיברנו.' : 'איזה תיק? אין פה שום תיק.');
+  }
+
+  /** The damaged vehicle at hand, for a mechanic to come to. */
+  get wreck() {
+    const { world } = this.host, p = world.player, hurt = (v) => v && !v.destroyed && !v.removed && (v.health < v.maxHealth * 0.97 || v.flat || v.wounds?.some(Boolean));
+    if (hurt(p.vehicle)) return p.vehicle;
+    return world.vehicles.filter((v) => hurt(v) && !v.driver && Math.hypot(v.x - p.x, v.z - p.z) < 7)[0] || null;
+  }
+
+  callMechanic() {
+    const v = this.wreck;
+    if (!v || !this.spend(this.mechanicFee(v))) return;
+    repair(v);
+    this.host.toast('המוסכניק תיקן את הרכב במקום', 2.6);
+    this.host.audio.jingle('cash');
+  }
+
+  mechanicFee(v) {
+    return 60 + Math.round(((1 - v.health / v.maxHealth) * 200) / 10) * 10;
+  }
+
+  // ------------------------------------------------------------- a robbery
+
+  hire(role, tier) {
+    const { save } = this, { price } = CREW[role].tiers[tier - 1];
+    if (save.crew[role] || !this.slip(price)) return false;
+    save.crew[role] = tier;
+    return true;
+  }
+
+  learn(id) {
+    const { save } = this;
+    if (save.intel.includes(id) || !this.slip(INTEL[id].price)) return false;
+    save.intel.push(id);
+    return true;
+  }
+
+  /** What the crew and the informers are good for on the day; who fails is decided now. They are paid for this once. */
+  startJob() {
+    const { save, host } = this, { rng } = host.world, plan = { alarm: 0, crack: 1, guards: 0, share: 0, more: 1, exit: false, car: null, words: [] };
+    for (const [role, tier] of Object.entries(save.crew)) {
+      const t = CREW[role].tiers[tier - 1];
+      if (rng() < t.fail) {
+        plan.words.push([CREW[role].name, { hacker: 'נחסמתי. הם יודעים שאנחנו כאן!', driver: 'יש פה ניידת. אני עף, סליחה.', shooter: 'אין לי זווית. אתה לבד בפנים.' }[role]]);
+        if (role === 'hacker') plan.alarm -= 4;
+        continue;
+      }
+      plan.share += t.share;
+      if (role === 'hacker') {
+        plan.alarm += t.alarm;
+        plan.crack = t.crack;
+        plan.words.push([CREW[role].name, 'אני במערכת. תתחיל, אני אחזיק אותה כמה שאפשר.']);
+      } else if (role === 'shooter') plan.guards = t.guards;
+      else plan.car = t;
+    }
+    if (save.intel.includes('cameras')) plan.alarm += 5;
+    if (save.intel.includes('vault')) plan.more = 1.5;
+    plan.exit = save.intel.includes('exit');
+    save.crew = {};
+    save.intel = [];
+    return plan;
+  }
+
+  /** The vault is open: what is left once everybody has had their share. */
+  divide(found, plan) {
+    const all = Math.round(found * plan.more), mine = Math.round(all * (1 - plan.share));
+    this.loot(mine);
+    this.getaway = { car: plan.car, exit: plan.exit };
+    return { all, mine };
+  }
+
+  /** Out in the street again after a robbery: by the side door if there is one, and to the car if it came. */
+  escape(door) {
+    const { getaway, host } = this, { world } = host, p = world.player;
+    this.getaway = null;
+    if (!getaway) return;
+    if (getaway.exit) {
+      const other = world.city.doors.all.filter((d) => d !== door && Math.hypot(d.x - door.x, d.z - door.z) > 28).sort((a, b) => Math.hypot(a.x - door.x, a.z - door.z) - Math.hypot(b.x - door.x, b.z - door.z))[0];
+      if (other) {
+        host.placePlayer(other.x + other.nx * 1.4, other.z + other.nz * 1.4);
+        host.rig.reset(Math.atan2(other.nx, other.nz), -0.12);
+        if (world.wanted.level > 2) setWanted(world, world.wanted.level - 1);
+        host.toast('יצאת מדלת השירות, ברחוב אחר', 3);
+      }
+    }
+    if (!getaway.car) return;
+    const at = lane(world, 5, 34) || lane(world, 5, 80);
+    if (!at) return;
+    const right = [-Math.cos(at.yaw), Math.sin(at.yaw)], v = createVehicle(getaway.car.car, at.x + right[0] * 1.5, at.z + right[1] * 1.5, at.yaw, { role: 'parked', color: '#15161a', sleeping: false });
+    v.persistent = true;
+    tune(v, getaway.car.parts || {});
+    world.vehicles.push(v);
+    host.waypoint = { x: v.x, z: v.z };
+    host.routeTimer = 0;
+    host.say('נהג המילוט', 'הרכב השחור, המנוע דולק. סימנתי לך. סע!');
+    world.emit('door', { x: v.x, y: v.y + 1, z: v.z });
+  }
+
+  // ---------------------------------------------------------------- property
+
+  level(place, kind) {
+    return this.save.upgrades[place.id]?.[kind] || 0;
+  }
+
+  upgradeCost(place, kind) {
+    const step = this.level(place, kind);
+    return step > 2 ? null : Math.round((place.price * UPGRADES[kind].costs[step]) / 10) * 10;
+  }
+
+  upgrade(place, kind) {
+    const cost = this.upgradeCost(place, kind);
+    if (!cost || !this.spend(cost)) return false;
+    (this.save.upgrades[place.id] ||= {})[kind] = this.level(place, kind) + 1;
+    return true;
+  }
+
+  /** Dollars an hour from a business with what has been put into it. */
+  wage(place) {
+    return Math.round(place.wage * (1 + 0.35 * this.level(place, 'gear')));
+  }
+
+  /** The takings of `hours` from a list of businesses: what comes in, what is washed, who was broken into. */
+  payday(places, hours) {
+    const { save, host } = this, { rng } = host.world, robbed = [];
+    let income = 0, washed = 0, fee = 0;
+    for (const place of places) {
+      if (rng() < BREAK_INS[this.level(place, 'security')]) {
+        robbed.push(place);
+        continue;
+      }
+      const sum = this.wage(place) * hours;
+      income += sum;
+      const wash = Math.min(save.dirty, Math.round(sum * 2.5)), cut = Math.round(wash * FEES[this.level(place, 'staff')]);
+      save.dirty -= wash;
+      washed += wash - cut;
+      fee += cut;
+    }
+    save.bank += income + washed;
+    return { income, washed, fee, robbed };
+  }
+
+  owns(home) {
+    return this.save.homes.includes(home.id);
+  }
+
+  homeAt(x, z) {
+    return this.homes.find((h) => (h.x - x) ** 2 + (h.z - z) ** 2 < 4) || null;
+  }
+
+  buyHome(home) {
+    if (this.owns(home) || !this.spend(home.price)) return false;
+    this.save.homes.push(home.id);
+    return true;
+  }
+
+  /** How many cars more than the first few there is room for. */
+  get room() {
+    return this.homes.reduce((sum, h) => sum + (this.owns(h) ? h.cars : 0), 0);
+  }
+
+  /** Everything carried goes on the shelf, where no policeman finds it. */
+  store() {
+    const { save, host } = this, p = host.world.player, guns = Object.fromEntries(Object.entries(p.ammo).filter(([id]) => id !== 'fist'));
+    this.merge(save.stash, guns);
+    p.ammo = { fist: { clip: 0, reserve: 0 } };
+    p.weapon = 'fist';
+    return Object.keys(guns).length;
+  }
+
+  fetch(id) {
+    const { save, host } = this, slot = save.stash[id];
+    if (!slot) return;
+    this.merge(host.world.player.ammo, { [id]: slot });
+    delete save.stash[id];
+  }
+
+  /** Every morning at eight: what the bank adds, and what the insurance and the houses take. */
+  update() {
+    const { host, save } = this, { hour } = host.world.env, passed = this.hour === null ? 0 : (hour - this.hour + 24) % 24, until = (8 - (this.hour ?? 8) + 24) % 24 || 24, morning = passed > 0 && passed < 23 && until <= passed;
+    this.hour = hour;
+    if (!morning) return;
+    this.bribed = 0;
+    const interest = Math.min(300, Math.round(save.bank * 0.01)), due = save.owned.length * 15 + save.homes.length * 40;
+    save.bank += interest;
+    const paid = due ? this.bill(due, true) : 0;
+    if (interest || paid) host.toast([interest && `ריבית מהבנק ${formatMoney(interest)}`, paid && `ביטוח ואחזקה ${formatMoney(paid)}`].filter(Boolean).join(' · '), 3.2);
+  }
+}
+
+return { KIT, LIGHT_VEST, CREW, INTEL, HIDEOUTS, UPGRADES, Economy };
+})();
+const __m_game_moneyMenus_js = (() => {
+// The menus of everything money is for: the bank, the plan of a robbery, businesses and hideouts.
+
+const { formatMoney } = __m_core_util_js;
+const { WEAPONS } = __m_sim_combat_js;
+const { CREW, INTEL, UPGRADES, KIT, LIGHT_VEST } = __m_game_economy_js;
+
+const purse = ({ save }) => [['מזומן שעליך', formatMoney(save.money)], ['בבנק', formatMoney(save.bank)], save.dirty > 0 && ['שטרות מסומנים', formatMoney(save.dirty)]].filter(Boolean);
+const leave = (game, back) => (back ? { label: 'חזרה', primary: true, action: back } : { label: 'יציאה', primary: true, action: () => game.resume() });
+const go = (game, builder) => () => game.menu.show(builder, { kind: 'shop' });
+
+function bankMenu(game, back = null) {
+  const { save, economy } = game, move = (kind, amount) => () => {
+    if (economy[kind](amount)) game.audio.jingle('cash');
+    game.persist();
+  };
+  return {
+    title: 'בנק המפרץ',
+    subtitle: save.dirty > 0 ? 'הבנק לא מקבל שטרות מסומנים. עסק שלך יכול להלבין אותם' : 'מה שבבנק לא הולך לאיבוד כשנפצעים או נעצרים. ריבית: 1% ביום',
+    table: purse(game),
+    items: [
+      { label: 'להפקיד הכול', value: formatMoney(save.money), disabled: !save.money, action: move('deposit', Infinity) },
+      { label: 'להפקיד', value: '$1,000', disabled: save.money < 1000, action: move('deposit', 1000) },
+      { label: 'למשוך', value: '$500', disabled: save.bank < 500, action: move('withdraw', 500) },
+      { label: 'למשוך', value: '$5,000', disabled: save.bank < 5000, action: move('withdraw', 5000) },
+      { label: 'למשוך הכול', value: formatMoney(save.bank), disabled: !save.bank, action: move('withdraw', Infinity) },
+      leave(game, back),
+    ],
+    back: back || (() => game.resume()),
+  };
+}
+
+/** The board on which a robbery is planned: who comes along, and what is known. */
+function planMenu(game, back = null) {
+  const { save, economy } = game, here = () => planMenu(game, back), hired = Object.entries(save.crew).map(([role, tier]) => CREW[role].tiers[tier - 1]);
+  const share = Math.round(hired.reduce((sum, t) => sum + t.share, 0) * 100);
+  return {
+    title: 'לתכנן שוד',
+    subtitle: hired.length || save.intel.length ? `הכול מוכן לפריצה הבאה לכספת בבנק המפרץ · הצוות לוקח ${share}% מהשלל` : 'בבנק המפרץ יש כספת. צוות ומודיעין משלמים מראש, ומשמשים לפריצה אחת',
+    table: purse(game),
+    items: [
+      ...Object.entries(CREW).map(([role, r]) => {
+        const tier = save.crew[role];
+        return { label: r.name, value: tier ? r.tiers[tier - 1].who : 'אין', hint: r.does, action: go(game, () => crewMenu(game, role, go(game, here))) };
+      }),
+      ...Object.entries(INTEL).map(([id, info]) => {
+        const known = save.intel.includes(id);
+        return { label: `מודיעין: ${info.name}`, value: known ? 'ידוע' : formatMoney(info.price), hint: info.tells, disabled: known || !economy.canSlip(info.price), action: () => { if (economy.learn(id)) game.persist(); } };
+      }),
+      game.world.city.bank && { label: 'לסמן את הבנק במפה', action: () => { game.waypoint = { x: game.world.city.bank.x, z: game.world.city.bank.z }; game.routeTimer = 0; game.resume(); game.toast('הבנק סומן במפה', 2); } },
+      leave(game, back),
+    ],
+    back: back || (() => game.resume()),
+  };
+}
+
+function crewMenu(game, role, back) {
+  const { save, economy } = game, r = CREW[role], hired = save.crew[role];
+  return {
+    title: r.name,
+    subtitle: r.does + '. ככל שהוא יקר יותר, הוא טוב יותר ומאכזב פחות',
+    items: [
+      ...r.tiers.map((t, i) => ({
+        label: t.who, value: hired === i + 1 ? 'נשכר' : formatMoney(t.price), hint: `סיכוי שייכשל: ${Math.round(t.fail * 100)}% · לוקח ${Math.round(t.share * 100)}% מהשלל`, disabled: Boolean(hired) || !economy.canSlip(t.price),
+        action: () => {
+          if (!economy.hire(role, i + 1)) return;
+          game.persist();
+          back();
+        },
+      })),
+      { label: 'חזרה', primary: true, action: back },
+    ],
+    back,
+  };
+}
+
+/** Everything the player owns that earns, and what can be put into it. */
+function propertyMenu(game, back = null) {
+  const { save, economy, business } = game, here = () => propertyMenu(game, back), mine = business.places.filter((q) => business.has(q)), next = business.places.filter((q) => !business.has(q)).sort((a, b) => a.price - b.price)[0];
+  return {
+    title: 'עסקים ונכסים',
+    subtitle: mine.length ? `ההכנסות נכנסות ישר לבנק · ${formatMoney(business.wage)} לשעת משחק` : 'עסק מכניס כסף בעצמו, ומלבין שטרות מסומנים דרך הקופה',
+    table: purse(game),
+    items: [
+      ...mine.map((q) => ({ label: q.door.name, value: `${formatMoney(economy.wage(q))} לשעה`, hint: Object.entries(UPGRADES).map(([kind, u]) => `${u.name} ${'●'.repeat(economy.level(q, kind))}${'○'.repeat(3 - economy.level(q, kind))}`).join(' · '), action: go(game, () => upgradeMenu(game, q, go(game, here))) })),
+      next && { label: `למכירה: ${next.door.name}`, value: formatMoney(next.price), hint: `${formatMoney(next.wage)} לשעה · לחץ כדי לסמן במפה, וקונים אצל המוכר`, action: () => mark(game, next.door) },
+      ...economy.homes.map((h) => ({ label: h.name, value: economy.owns(h) ? 'שלך' : formatMoney(h.price), hint: `מחבוא: מחסן נשקים, מיטה ומקום לעוד ${h.cars} רכבים · לחץ לסימון במפה`, action: () => mark(game, h) })),
+      leave(game, back),
+    ],
+    back: back || (() => game.resume()),
+  };
+}
+
+function mark(game, { x, z }) {
+  game.waypoint = { x, z };
+  game.routeTimer = 0;
+  game.resume();
+  game.toast('סומן במפה', 2);
+}
+
+function upgradeMenu(game, place, back = null) {
+  const { economy, save } = game;
+  return {
+    title: place.door.name,
+    subtitle: `${formatMoney(economy.wage(place))} לשעת משחק · מזומן: ${formatMoney(save.money)}`,
+    items: [
+      ...Object.entries(UPGRADES).map(([kind, u]) => {
+        const level = economy.level(place, kind), cost = economy.upgradeCost(place, kind);
+        return {
+          label: `${u.name} ${'●'.repeat(level)}${'○'.repeat(3 - level)}`, value: cost ? formatMoney(cost) : 'מלא', hint: u.hint + u.at[level] + (cost ? ` ← ${u.at[level + 1]}` : ''), disabled: !cost || save.money < cost,
+          action: () => { if (economy.upgrade(place, kind)) game.persist(); },
+        };
+      }),
+      leave(game, back),
+    ],
+    back: back || (() => game.resume()),
+  };
+}
+
+/** At the door of a hideout: the offer, or what there is inside. */
+function hideoutMenu(game, home, enter) {
+  const { economy, save, world } = game, busy = Boolean(game.missions.active) || world.wanted.level > 0;
+  if (!economy.owns(home)) {
+    return {
+      title: home.name,
+      subtitle: `למכירה · מזומן: ${formatMoney(save.money)}${save.bank ? ` · בבנק: ${formatMoney(save.bank)}` : ''}`,
+      items: [
+        { label: 'לקנות את המקום', value: formatMoney(home.price), hint: `מחסן לנשקים שלא מוחרם, מיטה, ארון בגדים ומקום לעוד ${home.cars} רכבים`, disabled: save.money < home.price, action: () => {
+          if (!economy.buyHome(home)) return;
+          game.persist();
+          game.banner(home.name + ' שלך', `${save.homes.length}/${economy.homes.length} מחבואים`, 'win', 3.5);
+          game.resume();
+        } },
+        enter && { label: 'להיכנס לבניין', action: enter },
+        leave(game),
+      ],
+      back: () => game.resume(),
+    };
+  }
+  const sleep = (hour) => () => {
+    game.sleepUntil(hour);
+    game.resume();
+  };
+  return {
+    title: home.name,
+    subtitle: busy ? 'אפשר להתחמש, אבל לא לנוח באמצע מרדף או משימה' : 'המחבוא שלך. ההתקדמות נשמרת כאן',
+    items: [
+      { label: 'מחסן הנשקים', value: String(Object.keys(save.stash).length), hint: 'מה שכאן לא מוחרם במעצר', action: go(game, () => stashMenu(game, go(game, () => hideoutMenu(game, home, enter)))) },
+      { label: 'לוח התכנון', hint: 'צוות ומודיעין לשוד הבא', action: go(game, () => planMenu(game, go(game, () => hideoutMenu(game, home, enter)))) },
+      { label: 'לישון עד הבוקר', value: '07:30', disabled: busy, action: sleep(7.5) },
+      { label: 'לישון עד הערב', value: '19:00', disabled: busy, action: sleep(19) },
+      { label: 'להחליף בגדים', hint: 'בחינם, מהארון', action: () => game.changeClothes() },
+      enter && { label: 'להיכנס לבניין', disabled: busy, action: enter },
+      leave(game),
+    ],
+    back: () => game.resume(),
+  };
+}
+
+function stashMenu(game, back) {
+  const { economy, save, world } = game, p = world.player, carried = Object.keys(p.ammo).filter((id) => id !== 'fist');
+  return {
+    title: 'מחסן הנשקים',
+    subtitle: 'מה שעל המדף נשאר שלך גם אם נעצרת',
+    items: [
+      { label: 'להניח את הכול על המדף', value: String(carried.length), disabled: !carried.length, action: () => { economy.store(); game.persist(); } },
+      ...Object.entries(save.stash).map(([id, slot]) => ({ icon: id, label: `לקחת: ${WEAPONS[id].name}`, value: WEAPONS[id].melee ? '' : `${slot.clip + slot.reserve} כדורים`, action: () => { economy.fetch(id); game.persist(); } })),
+      { label: 'חזרה', primary: true, action: back },
+    ],
+    back,
+  };
+}
+
+/** The bill after a death or an arrest. */
+function accountMenu(game, kind, lines) {
+  return {
+    title: kind === 'busted' ? 'שוחררת בערבות' : 'השתחררת מבית החולים',
+    subtitle: game.save.bank > game.save.money ? 'טוב שרוב הכסף היה בבנק' : 'רק מזומן הולך לאיבוד. מה שבבנק נשאר שלך',
+    table: lines,
+    wide: true,
+    items: [
+      kind === 'busted' && game.save.seized && { label: 'לפדות את הציוד שהוחרם', value: formatMoney(game.economy.ransom), hint: 'אפשר גם אחר כך, בדלפק של תחנת המשטרה', disabled: !game.economy.canRedeem, action: () => { if (game.economy.redeem()) { game.persist(); game.resume(); game.toast('הציוד חזר אליך', 2.4); } } },
+      { label: 'להמשיך', primary: true, action: () => game.resume() },
+    ],
+    back: () => game.resume(),
+  };
+}
+
+/** What a shop has for looking after oneself. */
+const suppliesItems = (game) => {
+  const { save, economy } = game, p = game.world.player;
+  return [
+    { label: 'ערכת עזרה ראשונה', value: formatMoney(KIT.price), hint: `יש לך ${save.kits}/${KIT.most} · B לשימוש`, disabled: save.kits >= KIT.most || save.money < KIT.price, action: () => { if (economy.buyKit()) game.persist(); } },
+    { icon: 'armor', label: 'שכפ״ץ קל', value: formatMoney(LIGHT_VEST.price), hint: 'חצי הגנה', disabled: p.armor >= LIGHT_VEST.armor || save.money < LIGHT_VEST.price, action: () => { if (economy.spend(LIGHT_VEST.price)) p.armor = LIGHT_VEST.armor; game.persist(); } },
+  ];
+};
+
+return { bankMenu, planMenu, propertyMenu, upgradeMenu, hideoutMenu, stashMenu, accountMenu, suppliesItems };
+})();
 const __m_game_interact_js = (() => {
 // The small things a person can do in the street: sit down, buy a snack, rummage in a bin, read
 // the headlines, talk to somebody, ride the ferris wheel. Whatever is nearest answers the E key.
@@ -34733,6 +35379,7 @@ const { districtAt, districtName } = __m_world_layout_js;
 const { Fishing } = __m_game_fishing_js;
 const { Hoops } = __m_game_hoops_js;
 const { Golf } = __m_game_golf_js;
+const { bankMenu } = __m_game_moneyMenus_js;
 const { DAMAGES, settle } = __m_sim_quarrels_js;
 const { balloonHeight, BALLOON_RIDE } = __m_gfx_skyView_js;
 const { place, railAt, wait, RAIL_Y, TRAINS } = __m_world_monorail_js;
@@ -34892,6 +35539,12 @@ class Interactions {
     if (golf && Math.abs(golf.z - p.z) < 3.4 && (!best || best.label === 'לדבר')) {
       const bay = golf.bays.find((x) => Math.abs(x - p.x) < 2.3 && !world.actors.some((a) => a !== p && !a.removed && Math.hypot(a.x - x, a.z - golf.z) < 1.8));
       if (bay !== undefined) best = { label: 'סל כדורים · $6', run: () => this.pay(6) && this.playGolf(golf, bay) };
+    }
+    const { bank } = world.city;
+    if (bank && (!best || best.label === 'לדבר')) {
+      // The two machines in the wall beside the porch.
+      const mx = bank.x - bank.nz * 4.85 + bank.nx * 1.3, mz = bank.z + bank.nx * 4.85 + bank.nz * 1.3;
+      if (Math.hypot(mx - p.x, mz - p.z) < 1.8) best = { label: 'כספומט', run: () => host.openPanel(() => bankMenu(host)) };
     }
     const pad = world.city.balloon;
     if (pad && Math.hypot(pad.x - p.x, pad.z - p.z) < 4.6 && (!best || best.label === 'לדבר' || /אוכל/.test(best.label))) best = { label: 'לעלות בכדור הפורח · $12', run: () => this.pay(12) && this.lift(pad) };
@@ -35880,6 +36533,20 @@ const LAYOUTS = {
     r.person('stand', -2.4, back + 1.5, Math.PI, { chance: 0.6 });
     r.spot('food', 3.7, 1.5, 'לקנות משהו לאכול · $6', { cost: 6, heal: 35 });
     r.spot('drink', 0.3, back + 1.35, 'בקבוק קר מהמקרר · $4', { cost: 4, heal: 20 });
+    // A cash machine by the wall, and first-aid kits on a hook beside it.
+    const wall = r.w / 2 - 0.3, dark = facade.paint('#1d2b3a', 0.35);
+    b.box(wall, 0, 2.7, 0.5, 1.7, 0.75, dark);
+    b.box(wall - 0.26, 1.05, 2.7, 0.03, 0.4, 0.52, facade.neon('#7fc8ff', 0.5));
+    b.box(wall - 0.3, 0.86, 2.7, 0.14, 0.05, 0.46, M.steel);
+    b.box(wall - 0.26, 1.5, 2.7, 0.03, 0.14, 0.62, facade.paint('#d9b04a', 0.25));
+    r.solid(wall, 2.7, 0.5, 0.75, 1.7);
+    r.spot('account', wall - 0.95, 2.7, 'כספומט', { reach: 1.1 });
+    for (let i = 0; i < 3; i++) {
+      b.box(wall + 0.12, 1.05 + i * 0.4, 1.55, 0.16, 0.26, 0.34, facade.paint('#f2f2ee', 0.5));
+      b.box(wall + 0.035, 1.14 + i * 0.4, 1.55, 0.01, 0.05, 0.16, facade.paint('#d8323a', 0.5));
+      b.box(wall + 0.035, 1.085 + i * 0.4, 1.55, 0.01, 0.16, 0.05, facade.paint('#d8323a', 0.5));
+    }
+    r.spot('kit', wall - 0.75, 1.5, 'ערכת עזרה ראשונה · $80', { reach: 1 });
     return r;
   },
 
@@ -36670,6 +37337,7 @@ const { setWanted } = __m_sim_police_js;
 const { WEAPONS, giveWeapon } = __m_sim_combat_js;
 const { STATIONS } = __m_audio_radio_js;
 const { POI } = __m_world_layout_js;
+const { bankMenu } = __m_game_moneyMenus_js;
 
 const REACH = 1.75;
 /** Opening hours; whatever is not listed never closes. */
@@ -36775,6 +37443,7 @@ class Indoors {
     // A tip from the board of the wanted turns up in the street.
     if (this.tip && !world.wanted.level && !host.missions.active) host.street.start(this.tip);
     this.tip = null;
+    if (!up) host.economy?.escape(this.door);
     if (up) {
       Object.assign(world.player, { x: up.px, y: up.top + 0.02, z: up.pz, onGround: true });
       this.roof = { x: up.px, y: up.top, z: up.pz, door: this.door };
@@ -36840,14 +37509,15 @@ class Indoors {
     if (heist.tick <= 0) {
       heist.tick = 0.22;
       host.audio.sample('noise', { gain: 0.1, duration: 0.16, cutoff: 3400, type: 'bandpass' });
-      if (heist.time > ALARM) host.audio.tone(Math.floor(heist.time * 2.2) % 2 ? 880 : 660, { gain: 0.08, duration: 0.2, type: 'square' });
+      if (heist.time > heist.alarm) host.audio.tone(Math.floor(heist.time * 2.2) % 2 ? 880 : 660, { gain: 0.08, duration: 0.2, type: 'square' });
     }
-    if (before < ALARM && heist.time >= ALARM) {
+    if (before < heist.alarm && heist.time >= heist.alarm) {
       setWanted(world, 3);
-      host.toast('האזעקה! השומרים יורים', 2.6);
+      let covered = heist.plan.guards; // so many the sharpshooter keeps their hands up
+      host.toast(covered ? 'האזעקה! הצלף מכסה אותך' : 'האזעקה! השומרים יורים', 2.6);
       for (const a of world.actors) {
         if (a.dead || a.ai?.type !== 'sit') continue;
-        if (a.ai.seat.role === 'cop') {
+        if (a.ai.seat.role === 'cop' && covered-- <= 0) {
           giveWeapon(a, 'pistol', 200);
           a.weapon = 'pistol';
           a.persistent = true;
@@ -36855,21 +37525,20 @@ class Indoors {
         } else a.ai.seat = { ...a.ai.seat, kind: 'surrender' };
       }
     }
-    if (heist.time < CRACKING) return;
+    if (heist.time < heist.crack) return;
     this.heist = null;
     this.take(heist.id, 2400);
-    const found = 3500 + Math.floor(world.rng() * 3500);
-    host.earn(found);
+    const { all, mine: found } = host.economy.divide(3500 + Math.floor(world.rng() * 3500), heist.plan);
     host.audio.jingle('cash');
     setWanted(world, 4);
     host.save.stats.heists = (host.save.stats.heists || 0) + 1;
-    host.banner('הכספת פתוחה', `$${found.toLocaleString('en-US')} · עכשיו לצאת מפה`, 'win', 3.5);
+    host.banner('הכספת פתוחה', `$${found.toLocaleString('en-US')} בשטרות מסומנים${all > found ? `, אחרי חלקו של הצוות` : ''} · עכשיו לצאת מפה`, 'win', 3.5);
     host.persist();
   }
 
   /** For the corner of the screen, while there is a job on in here. */
   get objective() {
-    return this.heist ? { title: 'שוד הבנק', text: this.heist.time < ALARM ? 'פורץ את הכספת בשקט…' : 'החזק מעמד עד שהכספת נפתחת', progress: { label: 'כספת', value: this.heist.time / CRACKING } } : null;
+    return this.heist ? { title: 'שוד הבנק', text: this.heist.time < this.heist.alarm ? 'פורץ את הכספת בשקט…' : 'החזק מעמד עד שהכספת נפתחת', progress: { label: 'כספת', value: this.heist.time / this.heist.crack } } : null;
   }
 
   update(dt) {
@@ -36965,11 +37634,16 @@ class Indoors {
         if (luck > 0.6) host.earn(5);
         return host.toast(luck > 0.6 ? 'ניצחת. $5 בחזרה' : ['נגמר הזמן בשלב 3', 'כל כך קרוב…', 'המפלצת הסגולה שוב ניצחה'][Math.floor(luck * 5) % 3], 2.4);
       }
-      case 'account': return host.toast(`יש לך $${host.save.money.toLocaleString('en-US')} · ${host.business?.wage ? `העסקים מכניסים $${host.business.wage} לשעה` : 'עדיין אין לך עסקים'}`, 4);
-      case 'vault':
-        this.heist = { time: 0, x: s.x, z: s.z, id: 'vault', tick: 0 };
+      case 'account': return host.openPanel(() => bankMenu(host));
+      case 'kit': return host.economy.buyKit() ? host.toast(`ערכת עזרה ראשונה בתיק · ${host.save.kits}`, 2.4) : host.save.kits >= 5 && host.toast('אין לך מקום לעוד ערכה', 2);
+      case 'vault': {
+        // A crew and what is known of the place make it quieter, quicker and richer.
+        const plan = host.economy.startJob();
+        this.heist = { time: 0, x: s.x, z: s.z, id: 'vault', tick: 0, plan, alarm: Math.max(1, ALARM + plan.alarm), crack: CRACKING * plan.crack };
+        for (const [who, words] of plan.words) host.say(who, words);
         this.anger(world.actors.find((a) => a.ai?.seat?.staff), 'מה אתה עושה שם?!');
         return host.toast('הישאר ליד הכספת עד שהיא נפתחת', 3);
+      }
       case 'lift': return this.leave(this.door.lift);
       case 'food': {
         if (!pay(s.cost)) return undefined;
@@ -37098,10 +37772,10 @@ class Indoors {
     a.ai.seat = { ...a.ai.seat, kind: 'surrender' };
     for (const o of world.actors) if (o !== a && o.ai?.type === 'sit' && o.ai.seat.kind === 'stand') o.ai.seat = { ...o.ai.seat, kind: 'surrender' };
     host.bubble(a, 'קח הכול, רק אל תירה!', 4);
-    host.earn(found);
+    host.economy.loot(found);
     host.audio.jingle('cash');
     setWanted(world, 2);
-    host.toast(`לקחת $${found}. האזעקה פועלת, המשטרה בדרך`, 3.5);
+    host.toast(`לקחת $${found} בשטרות מסומנים. האזעקה פועלת, המשטרה בדרך`, 3.5);
   }
 
   /** A record on: everybody who is on their feet dances until it is over. */
@@ -37140,7 +37814,8 @@ const { RAMPS } = __m_world_terrain_js;
 const { VEHICLES } = __m_sim_vehicleDefs_js;
 const { repair } = __m_sim_vehicle_js;
 const { taxiFor } = __m_sim_population_js;
-const { COLOURS, GARAGE_SIZE, PARTS, PRICES, paint, partPrice, tune } = __m_game_cars_js;
+const { bankMenu, planMenu, propertyMenu, suppliesItems } = __m_game_moneyMenus_js;
+const { COLOURS, PARTS, PRICES, paint, partPrice, tune } = __m_game_cars_js;
 
 const QUALITY_NAMES = { low: 'נמוכה', medium: 'בינונית', high: 'גבוהה', ultra: 'אולטרה' };
 const QUALITY_ORDER = ['low', 'medium', 'high', 'ultra'];
@@ -37188,6 +37863,7 @@ function newsMenu(game, back) {
     title: 'מה חדש',
     subtitle: 'בחירה בפריט שיש לו מקום מסמנת אותו במפה',
     items: [
+      { label: 'כסף עם משמעות', hint: 'בנק, צוות לשוד, שוחד, שדרוג עסקים ומחבואים. הכול בטלפון: T', action: () => game.menu.show(() => propertyMenu(game, () => game.menu.show(() => newsMenu(game, back))), { kind: 'shop' }) },
       { label: 'דלפק התלונות', hint: 'במשטרה אפשר למלא טופס אמיתי, ובעוד דקה או שתיים חוזרים אליך', action: go(-152, -148) },
       { label: 'העיר כבר לא שטוחה', hint: 'שכונת הווילות יושבת על גבעה, וגם המרכז והדרום', action: go(-340, 60) },
       { label: 'המוסכים של השכנים', hint: 'בקצה החניה של הבתים. לכולם יש דלת, ומישהו שמשתמש בכלים' },
@@ -37237,6 +37913,7 @@ function pauseMenu(game) {
         value: active ? `${active.def.name} — ${game.missions.objective?.text || active.def.brief}` : next ? `${next.name} — ${next.brief}` : 'כל המשימות הושלמו. העיר שלך.',
       },
       { label: 'ארנק', value: formatMoney(game.save.money) },
+      { label: 'בבנק', value: formatMoney(game.save.bank) },
       { label: 'משימות', value: `${game.save.missions.length}/${MISSIONS.length}` },
       { label: 'סלילים נדירים', value: `${game.save.tapes.length}/${TAPES.length}` },
       { label: 'קפיצות', value: `${game.save.stunts.length}/${RAMPS.length}` },
@@ -37300,7 +37977,8 @@ function controlsMenu(back) {
       ['Tab (להחזיק)', 'גלגל הנשקים · אפשר גם 1–9'],
       ['R', 'טעינה'],
       ['C', 'התכופפות · ברכב: מבט לאחור'],
-      ['T', 'טלפון: הרכבים שלך, מונית, נועה'],
+      ['T', 'טלפון: רכבים, מונית, עסקים, תכנון שוד ושוחד'],
+      ['B', 'ערכת עזרה ראשונה'],
       ['V', 'החלפת מצלמה'],
       ['N / Q', 'הדלקת הרדיו ברכב, ואחר כך החלפת תחנה'],
       ['H', 'צופר'],
@@ -37418,6 +38096,7 @@ function gunShopMenu(game) {
     items: [
       ...items,
       { icon: 'armor', label: 'שכפ״ץ', value: formatMoney(200), disabled: p.armor >= 100 || game.save.money < 200, action: () => { if (spend(game, 200)) p.armor = 100; game.persist(); } },
+      ...suppliesItems(game),
       { label: 'יציאה', primary: true, action: () => game.resume() },
     ],
     back: () => game.resume(),
@@ -37468,7 +38147,7 @@ const garage = (game) => () => game.menu.show(() => garageMenu(game), { kind: 's
 /** What a workshop offers for the vehicle that stands in it. */
 function workshopItems(game, v) {
   if (!v || !PRICES[v.type]) return [];
-  const mine = game.cars.recordOf(v), deed = Math.round((PRICES[v.type] * 0.45) / 10) * 10, full = game.save.owned.length >= GARAGE_SIZE;
+  const mine = game.cars.recordOf(v), deed = Math.round((PRICES[v.type] * 0.45) / 10) * 10, full = game.save.owned.length >= game.cars.size;
   return [
     { label: 'שיפורים', hint: 'מנוע, צמיגים, מיגון וניטרו', action: () => game.menu.show(() => tuneMenu(game, v), { kind: 'shop' }) },
     { label: 'צבע', hint: 'אחד עשר גוונים', value: formatMoney(90), action: () => game.menu.show(() => paintMenu(game, v), { kind: 'shop' }) },
@@ -37530,10 +38209,10 @@ function paintMenu(game, v) {
 }
 
 function dealerMenu(game) {
-  const full = game.save.owned.length >= GARAGE_SIZE;
+  const full = game.save.owned.length >= game.cars.size;
   return {
     title: 'סוכנות הרכב',
-    subtitle: full ? `יש לך כבר ${GARAGE_SIZE} רכבים. מכור אחד בטלפון` : `בארנק: ${formatMoney(game.save.money)}`,
+    subtitle: full ? `יש לך כבר ${game.cars.size} רכבים. מכור אחד בטלפון` : `בארנק: ${formatMoney(game.save.money)}`,
     items: [
       ...Object.entries(PRICES).sort((a, b) => a[1] - b[1]).map(([type, price]) => ({
         label: VEHICLES[type].name, value: formatMoney(price), hint: `${Math.round(VEHICLES[type].maxSpeed * 3.6)} קמ״ש`, disabled: full || game.save.money < price,
@@ -37554,6 +38233,7 @@ function dealerMenu(game) {
 
 /** Whoever can be rung up: the garage, a taxi, and Noa. */
 function phoneMenu(game, back = () => game.resume()) {
+  const again = () => game.menu.show(() => phoneMenu(game, back), { kind: 'shop' });
   const { cars, save, world } = game, busy = Boolean(game.missions.active) || Boolean(game.activities.race) || world.wanted.level > 0, next = game.missions.nextAvailable(save.missions);
   return {
     title: 'טלפון',
@@ -37577,6 +38257,11 @@ function phoneMenu(game, back = () => game.resume()) {
       !save.owned.length && { label: 'אין לך עדיין רכב משלך', hint: 'קונים או רושמים רכב בכל מוסך', disabled: true },
       save.owned.length > 0 && { label: 'למכור רכב', disabled: busy, action: () => game.menu.show(() => sellMenu(game), { kind: 'shop' }) },
       { label: 'להזמין מונית', disabled: busy || Boolean(world.player.vehicle), action: () => { game.resume(); game.toast(taxiFor(world) ? 'המונית בדרך' : 'אין מונית פנויה באזור', 3); } },
+      { label: 'עסקים ונכסים', value: game.business.wage ? `${formatMoney(game.business.wage)} לשעה` : '', hint: 'שדרוגים, הלבנה ומחבואים', action: () => game.menu.show(() => propertyMenu(game, again), { kind: 'shop' }) },
+      { label: 'לתכנן שוד', value: Object.keys(save.crew).length + save.intel.length ? 'מתקדם' : '', hint: 'האקר, נהג, צלף ומודיעין', action: () => game.menu.show(() => planMenu(game, again), { kind: 'shop' }) },
+      world.wanted.level > 0 && { label: 'לשחד את המוקד', value: game.economy.bribe ? formatMoney(game.economy.bribe) : 'אין מענה', hint: game.economy.bribe ? 'מוריד כוכב אחד. כל שיחה נוספת היום עולה יותר' : 'בדרגת מבוקשות כזאת אף אחד לא מרים את הטלפון', disabled: !game.economy.bribe || !game.economy.canSlip(game.economy.bribe), action: () => { game.resume(); game.economy.payBribe(); game.persist(); } },
+      game.economy.wreck && { label: 'להזמין מוסכניק לכאן', value: formatMoney(game.economy.mechanicFee(game.economy.wreck)), hint: 'מתקן את הרכב שלידך במקום', disabled: world.wanted.level > 0 || save.money < game.economy.mechanicFee(game.economy.wreck), action: () => { game.resume(); game.economy.callMechanic(); game.persist(); } },
+      save.kits > 0 && { label: 'להשתמש בערכת עזרה ראשונה', value: String(save.kits), hint: 'B', disabled: world.player.health >= world.player.maxHealth, action: () => { game.resume(); game.economy.useKit(); } },
       { label: 'להתקשר לנועה', action: () => { game.resume(); game.say('נועה', next ? `${next.name}. ${next.brief} סימנתי לך על המפה.` : 'אין כרגע שום דבר דחוף. תיהנה מהעיר, הרווחת אותה.'); if (next) game.waypoint = { x: next.start.x, z: next.start.z }; } },
       { label: 'לסיים', primary: true, action: back },
     ].filter(Boolean),
@@ -37653,7 +38338,9 @@ function creditsMenu(game) {
     subtitle: 'ברקן נעצר, השוק ניצל, ו-97.3 נשארת באוויר. אבל מישהו עדיין משלם לאנשים שלו: המערכה השנייה מתחילה במערכת העיתון.',
     table: [
       ['זמן משחק', formatTime(game.save.stats.playTime)],
-      ['כסף', formatMoney(game.save.money)],
+      ['מזומן', formatMoney(game.save.money)],
+      ['בבנק', formatMoney(game.save.bank)],
+      game.save.dirty > 0 && ['שטרות מסומנים', formatMoney(game.save.dirty)],
     ],
     items: [{ label: 'המשך לשחק', primary: true, action: () => game.resume() }],
     back: () => game.resume(),
@@ -37700,6 +38387,9 @@ const { Indoors, roomLight, homeDoor } = __m_game_indoors_js;
 const { flies } = __m_sim_vehicleDefs_js;
 const { defaultSave } = __m_game_storage_js;
 const Menus = __m_game_gameMenus_js;
+const { hideoutMenu, upgradeMenu, accountMenu } = __m_game_moneyMenus_js;
+const { Economy } = __m_game_economy_js;
+const { randomLook } = __m_sim_looks_js;
 const { formatMoney } = __m_core_util_js;
 const { clamp, clamp01, yawTo } = __m_core_math_js;
 
@@ -37780,6 +38470,7 @@ class Game {
     this.photo = this.photo || new Photo(this, this.dom.photo);
     this.callouts = ['medics', 'fire'].map((kind) => new Callouts(this, kind)); // help that comes by itself
     this.business = new Business(this); // shops the player owns
+    this.economy = new Economy(this); // the bank, what things cost, robberies and hideouts
     this.interact = new Interactions(this); // things to do in it
     this.indoors = new Indoors(this);
     this.bubbles = []; // what people are saying, over their heads
@@ -38001,6 +38692,19 @@ class Game {
   }
 
   /** Noa's flat has no angry residents, only a bed and a fridge. */
+  /** At the counter of a business that is the player's. */
+  manage(place) {
+    this.openPanel(() => upgradeMenu(this, place));
+  }
+
+  /** Out of the wardrobe of a hideout: a look put together at random, but one that stays. */
+  changeClothes() {
+    const p = this.world.player, { shirt, pants, top, print, shoes } = randomLook(this.world.rng), change = { shirt, pants, top, print, shoes };
+    p.look = { ...p.look, ...change };
+    this.save.look = { ...this.save.look, ...change };
+    this.persist();
+  }
+
   enterHome() {
     this.indoors.enter(homeDoor);
     for (const a of [...this.world.actors]) if (a !== this.world.player) this.world.removeActor(a);
@@ -38103,6 +38807,8 @@ class Game {
         if (v && d < spot.radius + 1 && Math.hypot(v.vx, v.vz) < 3 && v.def.kind !== 'boat' && !flies(v)) return spot;
       } else if (!v && d < spot.radius) return spot;
     }
+    const home = v || this.world.player.held ? null : this.economy.homeAt(f.x, f.z);
+    if (home) return { kind: 'hideout', home };
     const next = this.missions.nextAvailable(this.save.missions);
     if (next && !this.missions.active && !this.activities.busy && Math.hypot(f.x - next.start.x, f.z - next.start.z) < 5) {
       return { kind: 'mission', mission: next };
@@ -38118,6 +38824,7 @@ class Game {
     if (spot?.kind === 'mission') return `${key}התחל משימה: ${spot.mission.name}`;
     if (spot?.kind === 'guns') return `${key}חנות הנשק`;
     if (spot?.kind === 'home') return `${key}כניסה לדירה`;
+    if (spot?.kind === 'hideout') return key + spot.home.name + (this.economy.owns(spot.home) ? '' : ` · למכירה ${formatMoney(spot.home.price)}`);
     if (spot?.kind === 'garage') return `${key}מוסך`;
     const activity = this.activities.prompt();
     if (activity) return touch ? activity.replace(/^G\s*·\s*/, '') : this.input.lastDevice === 'pad' ? activity.replace(/^G/, 'צלב ימינה') : activity;
@@ -38166,6 +38873,7 @@ class Game {
       if (city.balloon) icons.push({ kind: 'balloon', x: city.balloon.x, z: city.balloon.z });
       for (const s of city.monorail) icons.push({ kind: 'rail', x: s.x, z: s.z });
       for (const s of city.ferryStops) icons.push({ kind: 'ferry', x: s.x, z: s.z });
+      for (const h of this.economy.homes) icons.push({ kind: this.economy.owns(h) ? 'home' : 'sale', x: h.x, z: h.z });
       for (const q of this.business.places) icons.push({ kind: this.business.has(q) ? 'owned' : 'sale', x: q.door.x, z: q.door.z });
       // Painted walls not photographed yet, once one is in the neighbourhood.
       for (const m of city.murals) if (Math.hypot(m.x - f.x, m.z - f.z) < 260 && !this.save.murals.includes(Math.round(m.x) + ',' + Math.round(m.z))) icons.push({ kind: 'mural', x: m.x, z: m.z });
@@ -38318,6 +39026,7 @@ class Game {
       this.hud.radio(station);
     }
     if (input.pressed('job') && !p.dead) this.activities.interact();
+    if (input.pressed('heal') && !p.dead) this.economy.useKit();
     if (input.pressed('phone') && !p.dead && !p.held && !world.room) this.openPanel(() => Menus.phoneMenu(this));
 
     if (input.pressed('use') && !p.dead) {
@@ -38325,6 +39034,7 @@ class Game {
       if (spot?.kind === 'mission') this.missions.start(spot.mission.id);
       else if (spot?.kind === 'guns') this.openPanel(() => Menus.gunShopMenu(this));
       else if (spot?.kind === 'home') this.openPanel(() => Menus.homeMenu(this));
+      else if (spot?.kind === 'hideout') this.openPanel(() => hideoutMenu(this, spot.home, () => { this.resume(); this.indoors.enter(spot.home.door); }));
       else if (spot?.kind === 'garage') this.openPanel(() => Menus.garageMenu(this));
       else {
         // A seat is left before anything else, and a car within reach comes before the street.
@@ -38462,7 +39172,7 @@ class Game {
 
   die(kind) {
     if (this.death) return;
-    this.death = { kind, time: 0, failed: null };
+    this.death = { kind, time: 0, failed: null, stars: this.world.wanted.level };
     this.street.cancel();
     const p = this.world.player;
     if (kind === 'busted') {
@@ -38478,12 +39188,11 @@ class Game {
 
   respawn() {
     this.indoors.abandon();
-    const { kind, failed } = this.death;
+    const { kind, failed, stars } = this.death;
     const save = this.save;
     const world = this.world;
     const p = world.player;
-    const fee = Math.min(save.money, kind === 'busted' ? Math.max(100, Math.round(save.money * 0.1)) : Math.min(500, Math.round(save.money * 0.08)));
-    save.money -= fee;
+    const account = this.economy.settle(kind, stars);
     if (kind === 'busted') {
       save.stats.arrests++;
       p.ammo = { fist: { clip: 0, reserve: 0 } };
@@ -38504,8 +39213,11 @@ class Game {
     this.rig.reset(0);
     this.death = null;
     this.persist();
-    this.hud.toast(fee ? `שילמת ${formatMoney(fee)}` : 'יצאת בשלום', 3);
-    if (failed) this.openPanel(() => Menus.failedMenu(this, failed.def, failed.reason));
+    if (failed) {
+      this.hud.toast(account[0] ? account[0].join(' ') : 'יצאת בשלום', 3);
+      this.openPanel(() => Menus.failedMenu(this, failed.def, failed.reason));
+    } else if (account.length) this.openPanel(() => accountMenu(this, kind, account));
+    else this.hud.toast('יצאת בשלום', 3);
   }
 
   // --------------------------------------------------------------------- loop
@@ -38645,6 +39357,7 @@ class Game {
         this.street.update(STEP);
         for (const c of this.callouts) c.update(STEP);
         this.business.update();
+        this.economy.update();
       }
       this.indoors.update(STEP);
       this.interact.update(STEP);
@@ -38686,6 +39399,8 @@ class Game {
     if (tell('board', 'רווח קופץ · A או D באוויר מסובבים את הקרש · כמה טריקים ברצף שווים יותר', v?.def.board)) return;
     if (tell('nitro', 'Shift מפעיל ניטרו. הוא מתמלא שוב לבד', v?.def.nitro)) return;
     if (tell('phone', 'T פותח טלפון: מונית, נועה, וכל רכב שרשום על שמך', world.time > 100 && !v)) return;
+    if (tell('bank', 'מזומן הולך לאיבוד במעצר ובפציעה. מפקידים בכספומט: בבנק ובכל מכולת', world.time > 90 && this.save.money > 1200)) return;
+    if (tell('marked', 'שטרות מסומנים קונים רק צוות, מודיעין ושוחד. עסק משלך מלבין אותם. הכול בטלפון: T', this.save.dirty > 0)) return;
     if (tell('garage', 'במוסך אפשר לקנות רכב, לשפר, לצבוע ולהתקין ניטרו', world.time > 220 && this.save.money > 2500)) return;
     if (tell('circuit', 'מסלול המפרץ: חצה את קו הזינוק להקפה חופשית, או עצור עליו ולחץ G למרוץ', p.z < -655 && p.x > -400 && p.x < 200)) return;
     if (tell('farm', 'הכפר: בטרקטור אפשר לעבוד בשדה עם G. כל רכב משכיב את התבואה', p.x < -652 && Math.abs(p.z) < 590)) return;
@@ -38827,6 +39542,8 @@ class Game {
     this.hud.tick(dt);
     this.hud.update({
       money: this.save.money,
+      dirty: this.save.dirty,
+      kits: this.save.kits,
       clock: world.env.clock(),
       wanted: w,
       objective,
@@ -39316,7 +40033,7 @@ class Hud {
     this.overlay = overlay;
     this.el = {};
     for (const id of [
-      'money', 'stars', 'clock', 'objective', 'objTitle', 'objText', 'objBar', 'objBarLabel', 'district', 'healthArc',
+      'money', 'dirty', 'kits', 'stars', 'clock', 'objective', 'objTitle', 'objText', 'objBar', 'objBarLabel', 'district', 'healthArc',
       'armorArc', 'weaponName', 'weaponArt', 'ammoClip', 'ammoReserve', 'speedo', 'speed', 'speedArc', 'gearLabel',
       'vehicleName', 'vehicleBar', 'radioName', 'radioFreq', 'radioStation', 'subtitle', 'prompt', 'promptKey',
       'promptText', 'toast', 'banner', 'bannerTitle', 'bannerText', 'fps', 'arrest', 'arrestBar',
@@ -39449,6 +40166,10 @@ class Hud {
 
   update(s) {
     this.set('money', formatMoney(s.money));
+    this.show('dirty', s.dirty > 0);
+    if (s.dirty > 0) this.set('dirty', formatMoney(s.dirty));
+    this.show('kits', s.kits > 0);
+    if (s.kits > 0) this.set('kits', '✚' + s.kits);
     this.set('clock', s.clock);
     const level = s.wanted.level;
     if (this.cache.get('stars:n') !== level) {
@@ -39723,7 +40444,7 @@ class Menu {
     if (spec.subtitle) panel.append(el('p', 'subtitle', spec.subtitle));
     if (spec.table) {
       const table = el('dl', spec.wide ? 'table wide' : 'table');
-      for (const [key, value] of spec.table) table.append(el('dt', '', key), el('dd', '', value));
+      for (const [key, value] of spec.table.filter(Boolean)) table.append(el('dt', '', key), el('dd', '', value));
       panel.append(table);
     }
     const list = el('div', 'menuItems');
