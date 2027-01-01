@@ -19322,6 +19322,21 @@ const small = (draw) => {
   return b.build();
 };
 
+function dolphin() {
+  const b = new MeshBuilder(256), back = facade.paint('#4f6475', 0.25), belly = facade.paint('#c9d3d9', 0.3);
+  b.ellipsoid(0, 0, 0.1, 0.26, 0.29, 0.95, 14, 9, back);
+  b.ellipsoid(0, -0.07, 0.14, 0.23, 0.25, 0.86, 12, 8, belly);
+  b.beam([0, -0.02, -0.6], [0, 0.03, -1.35], 0.17, 0.05, 9, back);
+  b.beam([0, -0.06, 0.95], [0, -0.09, 1.3], 0.1, 0.045, 8, back);
+  b.quad2([0, 0.25, 0.2], [0, 0.22, -0.22], [0, 0.6, -0.34], [0, 0.56, -0.22], back);
+  for (const s of [-1, 1]) {
+    b.quad2([0, 0.03, -1.22], [0, 0.03, -1.4], [s * 0.42, 0.03, -1.66], [s * 0.3, 0.03, -1.42], back);
+    b.quad2([s * 0.2, -0.14, 0.42], [s * 0.22, -0.14, 0.14], [s * 0.56, -0.34, -0.06], [s * 0.5, -0.32, 0.12], back);
+    b.ellipsoid(s * 0.2, 0.05, 0.82, 0.025, 0.03, 0.03, 5, 4, M.black);
+  }
+  return b.build();
+}
+
 class SeaView {
   constructor(renderer, effects) {
     this.renderer = renderer;
@@ -19330,6 +19345,9 @@ class SeaView {
     this.boats = ['#c8352c', '#2f6f9f', '#e0a526', '#3f7a52'].map((c) => make(sailingBoat(c)));
     this.skis = ['#e2574c', '#2f9c95'].map((c) => make(jetSki(c)));
     this.kites = [['#e2574c', '#f2b134'], ['#2f9c95', '#f4efe2'], ['#8a6ae0', '#e86ab0']].map(([a, c]) => make(kite(a, c)));
+    this.dolphin = make(dolphin());
+    // Each school goes round its own stretch of water, off the promenade and off the island.
+    this.schools = [[596, 90, 46], [640, 420, 60], [1500, 300, 120], [3200, 120, 395], [3200, 120, -372]].map(([x, z, r], i) => ({ x, z, r, many: 3 + (i % 3), phase: i * 1.9 }));
     this.rod = make(rod());
     this.line = make(small((b) => b.beam([0, 0, 0], [0, 0, 1], 0.004, 0.004, 3, facade.paint('#e8e4da', 0.5))));
     this.float = make(small((b) => {
@@ -19399,6 +19417,18 @@ class SeaView {
       if (!near(x, z, REACH)) continue;
       const s = Math.sign(o.speed), yaw = Math.atan2(-Math.sin(a) * o.rx * s, Math.cos(a) * o.rz * s);
       this.place(o, x, SEA_LEVEL + 0.12 + Math.sin(t * 0.9 + o.phase) * 0.1, z, yaw, Math.sin(t * 0.8 + o.phase) * 0.03, 0.1 + Math.sin(t * 0.6 + o.phase) * 0.05);
+    }
+    for (const q of this.schools) for (let i = 0; i < q.many; i++) {
+      // Up out of the water one after another, a few leaps, and then under for a while.
+      const beat = (t * 0.62 + q.phase + i * 0.23) % 5, u = beat % 1;
+      if (beat > 3 || u > 0.72) continue;
+      const a = ((t * 5.2) / Math.abs(q.r)) * Math.sign(q.r) + q.phase - i * (2.6 / q.r), out = Math.abs(q.r) * (1 + Math.sin(a * 3) * 0.06) + (i % 2) * 2.4, x = q.x + Math.cos(a) * out, z = q.z + Math.sin(a) * out * (Math.abs(q.r) > 300 ? 0.76 : 1);
+      if (!near(x, z, 300)) continue;
+      const k = u / 0.72, y = SEA_LEVEL - 0.75 + Math.sin(k * Math.PI) * 2.2, way = Math.sign(q.r);
+      mat4.compose(this.matrix, x, y, z, Math.atan2(-Math.sin(a) * way, Math.cos(a) * way), -Math.cos(k * Math.PI) * 0.95, 0, 1.25, 1.25, 1.25);
+      this.renderer.motion.fill(0);
+      this.renderer.draw(this.dolphin, this.matrix, null, MOVING, this.renderer.isVisible(x, y, z, 2.4), true);
+      if (dt && Math.abs(y - SEA_LEVEL) < 0.22 && Math.random() < dt * 22) this.effects.splash(x, SEA_LEVEL, z, 0.5);
     }
     if (env.night < 0.6 && env.rain < 0.4) {
       for (const o of this.fast) {
@@ -27472,6 +27502,7 @@ function defaultSave() {
     tapes: [],
     murals: [],
     cats: [],
+    feed: { followers: 12, posts: [], sponsors: 0, been: [] }, // the network: see feed.js
     isles: 0, // whether the island out at sea has been reached
     training: 0, // what has been earned in the gym
     rides: [], // those of the amusement park that have been tried
@@ -37766,6 +37797,7 @@ class Airport {
     game.fade = 1;
     world.env.hour = (world.env.hour + 2.5) % 24;
     game.banner(isle ? 'אי הדקלים' : 'ברייקווטר', isle ? 'הכפר בהמשך השביל, החוף מצפון, וההר מחכה למי שמעז' : 'טוב לחזור הביתה');
+    if (isle) game.feed.tell('isle', 0, true);
     if (isle) game.save.isles = Math.max(1, game.save.isles || 0);
     game.persist();
   }
@@ -37779,6 +37811,153 @@ class Airport {
 }
 
 return { flightAt, FLIGHT_TIME, Airport };
+})();
+const __m_game_feed_js = (() => {
+// "Waves", the network everybody in Breakwater is on. What the player does where somebody sees it is
+// filmed and posted; the more there is to it the further it spreads, and the more people follow.
+
+const { districtAt, districtName } = __m_world_layout_js;
+const { formatMoney } = __m_core_util_js;
+
+const HANDLES = ['noya.k', 'roi_gal', 'dekel_st', 'tamar.bay', 'yossi_kiosk', 'maya97', 'gali.on.air', 'port_rat', 'sunset_dana', 'oren.drives', 'shira_lens', 'bw_spotter', 'amit.fix', 'lior_surf', 'grandma.rut', 'nadav.eats'];
+/** What is said about each thing, how far it goes, and how long until the same thing is news again. */
+const KINDS = {
+  chase: { reach: 900, rest: 50, crime: 'היה מרדף משטרתי, חצי עיר ראתה.', says: ['מרדף משטרתי עכשיו {at}!! צילמתי הכול', 'סירנות {at} ומישהו נוסע כאילו אין מחר', 'אם אתם {at}, תתרחקו מהכביש. רציני'] },
+  evaded: { reach: 1600, rest: 60, crime: 'מישהו ברח למשטרה ופשוט נעלם.', says: ['הוא פשוט נעלם להם {at}. איך??', 'המשטרה: "אין תגובה". הרשת: 😂', 'תלמדו ממנו איך נעלמים {at}'] },
+  killed: { reach: 1100, rest: 60, crime: 'היה ירי ברחוב. נורא.', says: ['אני רועד. היה פה משהו נורא {at}', 'תישארו בבית. {at} לא בטוח עכשיו', 'העיר הזאת השתגעה. {at}, באמצע היום'] },
+  busted: { reach: 1300, rest: 60, crime: 'עצרו מישהו, עם אזיקים והכול.', says: ['תפסו אותו {at} 😮 הסרטון בתגובות', 'אזיקים, {at}, לעיני כולם'] },
+  wasted: { reach: 1500, rest: 60, crime: null, says: ['מישהו נפל {at} ואמבולנס בדרך', 'ראיתי את זה קורה {at}. עוד לא מעכל'] },
+  jump: { reach: 1400, rest: 45, crime: null, says: ['רכב טס באוויר {at}!! {n} מטר, מדדתי', 'לא עריכה. לא פילטר. {n} מטר באוויר {at}', 'סליחה, זה מכונית או מטוס? {at}'] },
+  heist: { reach: 9000, rest: 200, crime: 'שדדו את בנק המפרץ! הכספת פתוחה לרווחה.', says: ['שדדו את בנק המפרץ!!! אני מול הבנק', 'הכספת של בנק המפרץ ריקה. לא בדיחה', 'בנק המפרץ 0, שודד אלמוני 1'] },
+  coaster: { reach: 350, rest: 90, crime: null, says: ['מי זה שצורח ברכבת ההרים? אגדה', 'ידיים באוויר בלונה פארק 🎢 {n} קמ״ש'] },
+  isle: { reach: 700, rest: 200, crime: null, says: ['מישהו נחת באי הדקלים בלי קרם הגנה. מתפלל בשבילו', 'עוד תייר על האי. ההר כבר מעשן מרוב התרגשות'] },
+  summit: { reach: 2200, rest: 400, crime: null, says: ['מישהו עומד על שפת הר הגעש!! מהחוף רואים אותו', 'הדגל על ההר זז. יש שם בן אדם'] },
+};
+const TALK = ['החתול של השוק גנב לי שווארמה. שוב.', 'ראש העיר הבטיח גשר חדש. קיבלנו שלט חדש.', 'מי משאיר סלילים ישנים ברחבי העיר? זה נהיה מוזר', 'שקיעה {at} 🧡 בלי פילטר', 'מחפש שותף לדירה {at}. חתול זה בסדר, תופים לא', 'טיפ: השקשוקה ליד {at}. תודו לי אחר כך', 'הגלגל הענק נתקע לדקה וזו הייתה הדקה הכי טובה בשבוע', 'נועה ב-97.3 אמרה היום משהו על ברקן ואז השידור נחתך. מקרי?', 'ראיתי דולפינים מהטיילת!!', 'בידוק ביטחוני בנמל התעופה: הורדתי חגורה, נעליים וכבוד עצמי', 'מי צפר {at} בשלוש בלילה, אני רק רוצה לדבר'];
+const SPONSORS = [[100, 150, 'הקיוסק בטיילת'], [1000, 600, 'משקה האנרגיה גל'], [10000, 2500, 'בגדי סטטיק'], [50000, 9000, 'קסטרל מוטורס']];
+const LONG = 30;
+
+const count = (n) => (n < 1000 ? String(Math.round(n)) : n < 1e6 ? (n / 1000).toFixed(n < 10000 ? 1 : 0) + 'K' : (n / 1e6).toFixed(1) + 'M');
+
+class Feed {
+  constructor(game) {
+    this.game = game;
+    this.rested = {};
+    this.quiet = 40;
+    this.told = -99;
+    this.climbed = false;
+  }
+
+  get data() {
+    return (this.game.save.feed ||= { followers: 12, posts: [], sponsors: 0, been: [] });
+  }
+
+  /** Seconds played in all, which go on from one visit to the next. */
+  get now() {
+    return this.game.save.stats.playTime || 0;
+  }
+
+  where(x, z) {
+    return 'ב' + districtName(districtAt(x, z)).replace(/^ה/, '');
+  }
+
+  /** How many can see it from where they are. */
+  watchers(x, z) {
+    return this.game.world.actors.filter((a) => a !== this.game.world.player && !a.dead && ['ped', 'sit'].includes(a.ai?.type) && Math.hypot(a.x - x, a.z - z) < 60).length;
+  }
+
+  add(post) {
+    this.data.posts.unshift(post);
+    this.data.posts.length = Math.min(LONG, this.data.posts.length);
+    return post;
+  }
+
+  /** Something has happened that people talk about; `n` is for what can be measured. */
+  tell(kind, n = 0, sure = false) {
+    const { game } = this, { world } = game, { player: p, rng } = world, k = KINDS[kind], x = p.vehicle?.x ?? p.x, z = p.vehicle?.z ?? p.z;
+    if (world.time < (this.rested[kind] || 0)) return null;
+    const seen = this.watchers(x, z);
+    if (!seen && !sure) return null;
+    this.rested[kind] = world.time + k.rest;
+    const text = rng.pick(k.says).replace('{at}', this.where(x, z)).replace('{n}', Math.round(n));
+    if (k.crime) game.lastCrime = { time: world.time, text: k.crime };
+    const reach = k.reach * (0.6 + Math.min(seen, 14) * 0.09) * (0.5 + rng() ** 2 * 2.6) * (1 + Math.log10(this.data.followers + 10) * 0.35);
+    const post = this.add({ who: rng.pick(HANDLES), text, x, z, at: this.now, likes: 1, goal: Math.round(reach), mine: false });
+    if (world.time - this.told > 40) {
+      this.told = world.time;
+      game.toast(`גלים · ${post.who}: ${text}`, 4);
+      game.audio.tone(1180, { gain: 0.05, duration: 0.08 });
+      game.audio.tone(1480, { gain: 0.05, duration: 0.1, delay: 0.09 });
+    }
+    return post;
+  }
+
+  /** A picture of oneself, from wherever one is. New places are worth more than a familiar street. */
+  selfie() {
+    const { game } = this, { world } = game, { rng, player: p } = world, place = districtAt(p.x, p.z);
+    if (world.time < (this.rested.selfie || 0)) return game.toast('עוד רגע. אף אחד לא אוהב שני סלפים ברצף', 2.4);
+    this.rested.selfie = world.time + 50;
+    const fresh = !this.data.been.includes(place);
+    if (fresh) this.data.been.push(place);
+    p.wave = Math.max(p.wave || 0, 1.4);
+    const wanted = world.wanted.level, text = wanted ? `מבוקש ${'★'.repeat(wanted)} ועדיין יפה, ${this.where(p.x, p.z)}` : fresh ? `פעם ראשונה ${this.where(p.x, p.z)}!` : `שוב ${this.where(p.x, p.z)}. לא מתחרט`;
+    this.add({ who: 'אתה', text, x: p.x, z: p.z, at: this.now, likes: 1, goal: Math.round(this.data.followers * (0.25 + rng() * 0.5) + (fresh ? 180 : 20) + wanted * 260), mine: true });
+    game.audio.sample('noise', { gain: 0.16, duration: 0.07, cutoff: 5200, type: 'highpass' });
+    return game.toast(fresh ? 'פורסם! מקום חדש, והלבבות כבר מגיעים' : 'פורסם בגלים', 2.4);
+  }
+
+  update(dt) {
+    const { game, data } = this, { world } = game, { player: p, rng } = world;
+    for (const post of data.posts) {
+      if (post.likes >= post.goal) continue;
+      const more = Math.min(post.goal - post.likes, Math.max(0.4, (post.goal - post.likes) * 0.045) * dt);
+      post.likes += more;
+      if (!post.about) data.followers += more * (post.mine ? 0.12 : 0.07);
+      if (!post.viral && post.likes > 5000 && !post.about) {
+        post.viral = true;
+        game.banner('ויראלי!', `${count(post.goal)} לבבות, ו-${count(data.followers)} עוקבים אחריך עכשיו`);
+      }
+    }
+    const next = SPONSORS[data.sponsors];
+    if (next && data.followers >= next[0]) {
+      data.sponsors++;
+      game.earn(next[1]);
+      game.toast(`${count(next[0])} עוקבים! ${next[2]} משלמים לך ${formatMoney(next[1])} על פרסומת`, 5);
+      game.audio.jingle('win');
+    }
+    // The town also has other things to talk about.
+    this.quiet -= dt;
+    if (this.quiet < 0) {
+      this.quiet = 70 + rng() * 70;
+      this.add({ who: rng.pick(HANDLES), text: rng.pick(TALK).replace('{at}', this.where(p.x, p.z)), x: p.x, z: p.z, at: this.now, likes: 3, goal: 20 + Math.round(rng() ** 3 * 900), about: true });
+    }
+    const top = world.city.summit;
+    if (top && !this.climbed && Math.hypot(top.x - p.x, top.z - p.z) < 5) {
+      this.climbed = true;
+      this.tell('summit', 0, true);
+      game.earn(500);
+      game.banner('פסגת הר האש', `${Math.round(p.y)} מטר מעל הים · $500 מקופת התיירות`);
+    }
+  }
+}
+
+const ago = (s) => (s < 60 ? 'עכשיו' : s < 3600 ? `לפני ${Math.floor(s / 60)} דק׳` : `לפני ${Math.floor(s / 3600)} שע׳`);
+
+function feedMenu(game, back) {
+  const { feed } = game, { followers, posts } = feed.data, time = feed.now;
+  return {
+    title: 'גלים',
+    subtitle: `${count(followers)} עוקבים · מה שרואים אותך עושה, כולם יראו`,
+    items: [
+      { label: 'לפרסם סלפי מכאן', hint: feed.data.been.length ? `צולמת כבר ב-${feed.data.been.length} אזורים. מקום חדש שווה יותר` : 'מקום חדש שווה יותר', primary: true, action: () => { game.resume(); feed.selfie(); } },
+      ...posts.slice(0, 12).map((p) => ({ label: `${p.who} · ${ago(Math.max(0, time - p.at))}`, hint: p.text, value: `♥ ${count(p.likes)}`, action: () => { game.waypoint = { x: p.x, z: p.z }; game.routeTimer = 0; game.resume(); game.toast('המקום מהפוסט מסומן במפה', 2.2); } })),
+      { label: 'חזרה', action: back },
+    ],
+    back,
+  };
+}
+
+return { count, Feed, feedMenu };
 })();
 const __m_game_callouts_js = (() => {
 // Help that comes by itself: an ambulance for somebody lying in the street, a fire engine for a
@@ -39507,6 +39686,7 @@ class Interactions {
       const { fast, high } = ride, first = !host.save.rides.includes(park.id);
       this.leave();
       if (first) host.save.rides.push(park.id);
+      if (park.id === 'coaster') host.feed?.tell('coaster', fast * 3.6);
       const all = first && host.save.rides.length === RIDES.length;
       if (all) host.earn(400);
       host.toast(all ? 'ניסית את כל המתקנים בפארק! · $400' : `${park.name} · ${Math.round(fast * 3.6)} קמ״ש · ${Math.round(high)} מ׳ מעל הקרקע`, 4);
@@ -41479,6 +41659,7 @@ class Indoors {
     host.audio.jingle('cash');
     setWanted(world, 4);
     host.save.stats.heists = (host.save.stats.heists || 0) + 1;
+    host.feed?.tell('heist', 0, true);
     host.banner('הכספת פתוחה', `$${found.toLocaleString('en-US')} בשטרות מסומנים${all > found ? `, אחרי חלקו של הצוות` : ''} · עכשיו לצאת מפה`, 'win', 3.5);
     host.persist();
   }
@@ -41753,6 +41934,7 @@ return { Indoors, roomLight, homeDoor };
 const __m_game_gameMenus_js = (() => {
 // Content of every menu: title, pause, settings, shops, missions, statistics and help.
 
+const { feedMenu, count } = __m_game_feed_js;
 const { WEAPONS, WEAPON_ORDER, giveWeapon, hasWeapon } = __m_sim_combat_js;
 const { respray } = __m_sim_playerControl_js;
 const { MISSIONS } = __m_game_campaign_js;
@@ -41811,6 +41993,7 @@ function newsMenu(game, back) {
     title: 'מה חדש',
     subtitle: 'בחירה בפריט שיש לו מקום מסמנת אותו במפה',
     items: [
+      { label: 'גלים, הרשת החברתית', hint: 'אנשים מצלמים מה שאתה עושה. צבור עוקבים וחסויות, ופרסם סלפי. בטלפון: T', action: () => game.menu.show(() => feedMenu(game, () => game.resume()), { kind: 'shop' }) },
       { label: 'נמל התעופה', hint: 'כרטיס, בידוק ביטחוני, מעלית לשערים, וטיסה אמיתית מעל הים', action: go(-286, 622) },
       { label: 'אי הדקלים', hint: 'הר געש, כפר, חוף ומלון, 3 ק״מ בלב ים. בטיסה, במטוס פרטי או בסירה' },
       { label: 'בנק המפרץ', hint: 'חזית עמודים ואותיות זהב על הגג. להפקיד, למשוך, או לשדוד', action: go(8, -70) },
@@ -42211,6 +42394,7 @@ function phoneMenu(game, back = () => game.resume()) {
     title: 'טלפון',
     subtitle: `${world.env.clock()} · ${formatMoney(save.money)}${busy ? ' · עכשיו אי אפשר להזמין' : ''}`,
     items: [
+      { label: 'גלים · הרשת', value: `${count(game.feed.data.followers)} עוקבים`, hint: game.feed.data.posts[0]?.text || 'מה אומרים עליך בעיר', action: () => game.menu.show(() => feedMenu(game, again), { kind: 'shop' }) },
       { label: 'ניווט', hint: 'בנק, מוסך, נשק, שדה תעופה, לונה פארק ועוד', primary: true, action: () => game.menu.show(() => navigationMenu(game, again), { kind: 'shop' }) },
       ...save.owned.map((record) => {
         const fee = record.wrecked ? Math.round((PRICES[record.type] * 0.12) / 10) * 10 : 40, here = cars.about(record) === world.player.vehicle && world.player.vehicle;
@@ -42348,6 +42532,7 @@ const { Cars } = __m_game_cars_js;
 const { Complaints } = __m_game_complaints_js;
 const { Talk } = __m_game_talk_js;
 const { Airport } = __m_game_airport_js;
+const { Feed } = __m_game_feed_js;
 const { RIDES } = __m_world_rides_js;
 const { hasShift } = __m_game_shifts_js;
 const { admire, honked } = __m_sim_reactions_js;
@@ -42454,6 +42639,7 @@ class Game {
     this.dj = new Dj(this);
     this.cars = new Cars(this);
     this.complaints = new Complaints(this);
+    this.feed = new Feed(this); // what the town says about it all
     this.airport = new Airport(this); // flights, and who may be on the airfield
     this.talk?.end();
     this.talk = new Talk(this); // free conversation with whoever is about
@@ -43082,6 +43268,7 @@ class Game {
           }
           break;
         case 'death':
+          if (e.source === p && e.actor !== p) this.feed.tell('killed');
           if (e.source === p && e.actor !== p && (e.actor.ai?.type === 'goon' || e.actor.kind === 'cop')) this.save.stats.kills++;
           break;
         case 'pickup':
@@ -43089,11 +43276,13 @@ class Game {
           break;
         case 'wanted':
           if (e.level) this.hud.toast('מבוקש ' + '★'.repeat(e.level), 2.5);
+          if (e.level >= 2) this.feed.tell('chase');
           break;
         case 'wantedCleared':
           if (e.reason === 'evaded') {
             this.save.stats.evaded = (this.save.stats.evaded || 0) + 1;
             this.hud.toast('התחמקת מהמשטרה', 3);
+            this.feed.tell('evaded', 0, true);
             this.audio.jingle('cash');
           }
           break;
@@ -43129,14 +43318,17 @@ class Game {
         case 'landed':
           if (e.vehicle === p.vehicle) this.effects.addShake(clamp01((e.force - 2) / 16));
           this.activities.onLanded(e);
+          if (e.vehicle === p.vehicle && e.airTime > 0.95 && Math.hypot(e.vehicle.vx, e.vehicle.vz) > 12) this.feed.tell('jump', e.airTime * Math.hypot(e.vehicle.vx, e.vehicle.vz));
           break;
         case 'enter':
           e.vehicle.radio = false; // quiet every time, until it is turned on
           break;
         case 'wasted':
+          this.feed.tell('wasted');
           this.die('wasted');
           break;
         case 'busted':
+          this.feed.tell('busted');
           this.die('busted');
           break;
         default:
@@ -43311,6 +43503,7 @@ class Game {
   updatePlay(dt) {
     const world = this.world;
     this.talk.update();
+    this.feed.update(dt);
     const p = world.player;
     const intent = this.buildIntent(dt);
     this.handleButtons(intent);
