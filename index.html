@@ -78,6 +78,12 @@ button:focus-visible { outline: 2px solid var(--teal); outline-offset: 2px; }
 #stars .star.on { fill: var(--amber); stroke: #fff3cf; filter: drop-shadow(0 0 6px rgba(255, 194, 61, 0.8)); }
 #stars[data-seen="1"] .star.on { animation: siren 0.7s steps(1) infinite; }
 @keyframes siren { 0% { fill: #fff; } 50% { fill: var(--red); } }
+#hunt { display: flex; flex-direction: column; gap: 3px; align-items: stretch; width: 172px; padding: 5px 9px 7px; direction: rtl; font-size: 13.5px; font-weight: 700; color: var(--amber); background: var(--deck); }
+#hunt .bar { width: 100%; height: 4px; }
+#hunt .bar i { background: currentColor; transition: width 0.15s linear; }
+#hunt[data-mood="seen"] { color: var(--red); }
+#hunt[data-mood="alert"] { color: #ff9a4d; }
+#hunt[data-mood="hidden"] { color: var(--teal); }
 #arrest { display: flex; align-items: center; gap: 8px; direction: rtl; color: var(--red); font-weight: 700; }
 #arrest .bar { width: 130px; }
 #arrest .bar i { background: var(--red); }
@@ -350,6 +356,7 @@ body:has(#talk:not([hidden])) :is(#prompt, #subtitle, #banner, #toast, #objectiv
     <div class="ledger"><span id="clock"></span><b id="money"></b></div>
     <div class="purse"><i id="kits" title="ערכות עזרה ראשונה" hidden></i><i id="dirty" title="שטרות מסומנים" hidden></i></div>
     <div id="stars" aria-label="כוכבי מבוקש"></div>
+    <div id="hunt" hidden><span id="huntText"></span><div class="bar"><i id="huntBar"></i></div></div>
     <div id="arrest" hidden><span>מעצר</span><div class="bar"><i id="arrestBar"></i></div></div>
   </div>
 
@@ -15305,7 +15312,8 @@ function createActor(kind, x, z, opts = {}) {
 function damageActor(a, amount, world, source = null, info = {}) {
   if (a.dead || a.removed || amount <= 0) return 0;
   if (a.invulnerable) return 0;
-  let remaining = amount;
+  // The police would rather have the player alive.
+  let remaining = a.kind === 'player' && (source?.ai?.type === 'cop' || source?.role === 'police') ? amount * 0.6 : amount;
   if (a.armor > 0) {
     const absorbed = Math.min(a.armor, remaining * 0.75);
     a.armor -= absorbed;
@@ -22682,30 +22690,10 @@ function campsite(city, rng, cx, cz) {
 
 return { FIELD_COLOURS, FIELDS, inField, layFields, farmland, southland };
 })();
-const __m_world_funpark_js = (() => {
-// The amusement park south of the western crossroads: a gate, paved walks, booths, and everything of
-// the rides that stands still. What moves of them is in rides.js, and is drawn by gfx/ridesView.js.
-// All of it lies on flat land, so heights are heights above it.
+const __m_world_lettering_js = (() => {
+// Hebrew letters made of tubes, for signs as large as anybody likes: strokes in a box one high, given
+// as how wide the letter is and lines from left to right, bottom to top.
 
-const { M, facade, mat } = __m_world_materials_js;
-const { L } = __m_gfx_layers_js;
-const { FLAG } = __m_gfx_mesh_js;
-const { lathe, tube } = __m_gfx_shapes_js;
-const { makeRng } = __m_core_util_js;
-const { at } = __m_world_streetlife_js;
-const { lanterns, tent, table } = __m_world_quarters_js;
-const { FUNPARK, GATE } = __m_world_layout_js;
-const { SHIP, SWINGS, TOWER, COASTER_LENGTH, trackAt, onTrack } = __m_world_rides_js;
-
-const { x: OX, z: OZ } = FUNPARK, OPEN = [10, 1];
-const RED = facade.paint('#d8394a', 0.38), CREAM = facade.paint('#f7efdc', 0.5), TEAL = facade.paint('#1f9d96', 0.4), GOLD = facade.paint('#e0b042', 0.3), NAVY = facade.paint('#27365c', 0.5), WHITE = facade.paint('#f3f1ea', 0.4);
-const SPINE = facade.paint('#e23b52', 0.32), RAIL = facade.paint('#f4f0e6', 0.3), POST = facade.paint('#eef0f2', 0.45);
-const glow = (color, power = 0.85) => mat(L.WHITE, color, { emissive: power, flags: FLAG.NIGHT });
-const PINK = glow('#ff4f8f'), CYAN = glow('#3fe6ff'), YELLOW = glow('#ffd23f');
-
-// ------------------------------------------------------------------- lettering
-
-// Hebrew letters as strokes in a box one high: how wide, and lines from left to right, bottom to top.
 const GLYPHS = {
   א: [0.72, [[0, 1], [0.72, 0]], [[0.66, 1], [0.62, 0.68], [0.44, 0.42]], [[0.04, 0], [0.08, 0.34], [0.28, 0.6]]],
   ב: [0.72, [[0.05, 1], [0.6, 1], [0.6, 0]], [[0, 0], [0.72, 0]]],
@@ -22724,6 +22712,17 @@ const GLYPHS = {
   ק: [0.68, [[0, 1], [0.65, 1], [0.65, 0.5], [0.42, 0.18]], [[0.1, 0.62], [0.1, -0.36]]],
   ר: [0.64, [[0, 1], [0.48, 1], [0.62, 0.84], [0.62, 0]]],
   ת: [0.68, [[0.02, 1], [0.65, 1], [0.65, 0]], [[0.15, 1], [0.15, 0], [0, 0]]],
+  ז: [0.34, [[0.02, 1], [0.34, 1]], [[0.2, 1], [0.2, 0]]],
+  ח: [0.68, [[0, 1], [0.65, 1], [0.65, 0]], [[0.09, 1], [0.09, 0]]],
+  ט: [0.72, [[0.34, 0.6], [0.3, 0.96], [0.08, 1], [0.08, 0], [0.64, 0], [0.64, 0.86], [0.5, 1]]],
+  ך: [0.62, [[0, 1], [0.58, 1], [0.58, -0.36]]],
+  ן: [0.26, [[0.03, 1], [0.22, 1], [0.22, -0.36]]],
+  ע: [0.74, [[0.1, 1], [0.14, 0.5], [0.46, 0.06]], [[0.66, 1], [0.62, 0.4], [0.4, 0], [0, -0.06]]],
+  ף: [0.66, [[0.34, 0.54], [0.09, 0.54], [0.09, 1], [0.5, 1], [0.63, 0.84], [0.63, -0.36]]],
+  צ: [0.7, [[0.08, 1], [0.62, 0]], [[0.64, 1], [0.6, 0.7], [0.36, 0.5]], [[0.04, 0], [0.66, 0]]],
+  ץ: [0.68, [[0.08, 1], [0.3, 0.5], [0.3, -0.36]], [[0.64, 1], [0.58, 0.68], [0.3, 0.46]]],
+  ש: [0.84, [[0.02, 1], [0.14, 0], [0.62, 0], [0.8, 1]], [[0.42, 1], [0.38, 0.5], [0.1, 0.34]]],
+  '₪': [0.9, [[0.02, 0], [0.02, 1], [0.42, 1], [0.56, 0.85], [0.56, 0.34]], [[0.3, 0.66], [0.3, 0], [0.72, 0], [0.86, 0.15], [0.86, 1]]],
   ' ': [0.36],
 };
 const wide = (text) => [...text].reduce((sum, c) => sum + GLYPHS[c][0] + 0.26, -0.26);
@@ -22740,6 +22739,30 @@ function lettering(b, text, x, y, z, h, m, thick = 0.075) {
     right = left - 0.26 * h;
   }
 }
+
+return { wide, lettering };
+})();
+const __m_world_funpark_js = (() => {
+// The amusement park south of the western crossroads: a gate, paved walks, booths, and everything of
+// the rides that stands still. What moves of them is in rides.js, and is drawn by gfx/ridesView.js.
+// All of it lies on flat land, so heights are heights above it.
+
+const { M, facade, mat } = __m_world_materials_js;
+const { L } = __m_gfx_layers_js;
+const { FLAG } = __m_gfx_mesh_js;
+const { lathe, tube } = __m_gfx_shapes_js;
+const { makeRng } = __m_core_util_js;
+const { at } = __m_world_streetlife_js;
+const { lanterns, tent, table } = __m_world_quarters_js;
+const { lettering, wide } = __m_world_lettering_js;
+const { FUNPARK, GATE } = __m_world_layout_js;
+const { SHIP, SWINGS, TOWER, COASTER_LENGTH, trackAt, onTrack } = __m_world_rides_js;
+
+const { x: OX, z: OZ } = FUNPARK, OPEN = [10, 1];
+const RED = facade.paint('#d8394a', 0.38), CREAM = facade.paint('#f7efdc', 0.5), TEAL = facade.paint('#1f9d96', 0.4), GOLD = facade.paint('#e0b042', 0.3), NAVY = facade.paint('#27365c', 0.5), WHITE = facade.paint('#f3f1ea', 0.4);
+const SPINE = facade.paint('#e23b52', 0.32), RAIL = facade.paint('#f4f0e6', 0.3), POST = facade.paint('#eef0f2', 0.45);
+const glow = (color, power = 0.85) => mat(L.WHITE, color, { emissive: power, flags: FLAG.NIGHT });
+const PINK = glow('#ff4f8f'), CYAN = glow('#3fe6ff'), YELLOW = glow('#ffd23f');
 
 // ------------------------------------------------------------------ the ground
 
@@ -23152,7 +23175,104 @@ function funpark(city) {
   city.funpark = { ...FUNPARK, gate: GATE };
 }
 
-return { lettering, funpark };
+return { funpark };
+})();
+const __m_world_bank_js = (() => {
+// The bank: a front of columns before the foot of a tower, its name in gold over it, on the face of
+// the tower and on the roof, so that it is found from the other end of the avenue.
+
+const { facade, mat, M } = __m_world_materials_js;
+const { L } = __m_gfx_layers_js;
+const { FLAG } = __m_gfx_mesh_js;
+const { lathe } = __m_gfx_shapes_js;
+const { lettering } = __m_world_lettering_js;
+
+const MARBLE = mat(L.STUCCO, '#f3ecdc', { rough: 0.55, scale: 3 }), GOLD = facade.paint('#dcae3c', 0.25), BRONZE = facade.paint('#6b4a26', 0.35), NAVY = facade.paint('#14213d', 0.5), CARPET = facade.awning('#a8202f');
+const SHINE = mat(L.WHITE, '#ffcb52', { rough: 0.3, emissive: 0.5, flags: FLAG.NIGHT });
+const ATMS = [-2.05, 2.05]; // along the front, from the middle door
+
+/** `d`: the middle one of the doors. Everything is given along the front, outwards, and up. */
+function bankFront(city, d, roof) {
+  const yaw = Math.atan2(d.nx, d.nz), { near, far } = city.chunk(d.x, d.z), y = 0.22;
+  const at = (u, v) => [d.x + d.nz * u + d.nx * v, d.z - d.nx * u + d.nz * v];
+  for (const b of [near, far]) {
+    const box = (u, y0, v, w, h, deep, m) => b.rbox(at(u, v)[0], y + y0, at(u, v)[1], w, h, deep, yaw, m, { bottom: m });
+    box(0, 0, 0.2, 17.4, 7, 0.24, MARBLE);
+    for (const u of [0, -4.1, 4.1]) {
+      box(u, 0, 0.36, 2.5, 3.9, 0.1, GOLD);
+      box(u, 0, 0.42, 2.1, 3.6, 0.1, BRONZE);
+    }
+    for (const u of [-8.1, -6.15, -2.05, 2.05, 6.15, 8.1]) {
+      const [x, z] = at(u, 3.5);
+      lathe(b, [x, y, z], 'y', [[0.78, 0], [0.78, 0.22], [0.66, 0.3], [0.52, 0.5], [0.5, 2.6], [0.43, 6.2], [0.5, 6.32], [0.72, 6.7], [0.74, 6.95]], b === near ? 20 : 8, MARBLE, { crease: 0.6 });
+      if (b === near) city.colliders.addCircle(x, z, 0.6, y + 6.9, 'wall');
+    }
+    box(0, 6.95, 2.1, 18, 1.75, 4.2, MARBLE);
+    box(0, 8.7, 2.15, 18.6, 0.26, 4.5, GOLD);
+    // The gable, and the coin that stands on it.
+    const p = (u, h, v) => [at(u, v)[0], y + h, at(u, v)[1]], [l, r, t] = [[-9.2, 8.95], [9.2, 8.95], [0, 12.2]];
+    b.quad2(p(...l, 4.2), p(...r, 4.2), p(...t, 4.2), p(...t, 4.2), MARBLE);
+    b.quad2(p(...r, 0), p(...r, 4.4), p(...t, 4.4), p(...t, 0), GOLD);
+    b.quad2(p(...l, 4.4), p(...l, 0), p(...t, 0), p(...t, 4.4), GOLD);
+    for (const e of [l, r]) b.beam(p(e[0], e[1] + 0.05, 4.3), p(t[0], t[1] + 0.05, 4.3), 0.17, 0.17, 6, GOLD);
+    b.setTransform(...p(0, 0, 0), yaw);
+    const n = b === near ? 36 : 14;
+    lathe(b, [0, 14.3, 3.4], 'z', [[0, -0.3], [2.0, -0.3], [2.0, -0.22], [2.3, -0.24], [2.3, 0.24], [2.0, 0.22], [2.0, 0.3], [0, 0.3]], n, GOLD, { crease: 0.4 });
+    lettering(b, '₪', 0, 13.35, 3.78, 1.9, NAVY, 0.1);
+    lettering(b, 'בנק המפרץ', 0, 7.2, 4.34, 1.15, SHINE, 0.085);
+    // On the face of the tower: one word, as high as a house.
+    b.box(0, 18.6, 0.35, 15.6, 7.4, 0.3, NAVY);
+    for (const h of [18.5, 25.9]) b.box(0, h, 0.42, 16, 0.22, 0.5, GOLD);
+    for (const s of [-1, 1]) b.box(s * 7.9, 18.5, 0.42, 0.22, 7.6, 0.5, GOLD);
+    lettering(b, 'בנק', 0, 19.9, 0.72, 4.8, SHINE, 0.085);
+    b.resetTransform();
+  }
+  // Seen over the roofs, from the street and from the avenue.
+  if (roof) for (const b of [near, far]) for (const [x, z, turn] of [[roof.x, roof.z0 + 0.8, Math.PI], [roof.x1 - 0.8, roof.z, Math.PI / 2], [roof.x, roof.z1 - 0.8, 0]]) {
+    b.setTransform(x, roof.y, z, turn);
+    lettering(b, 'בנק המפרץ', 0, 1.9, 0, 5, SHINE, 0.075);
+    if (b === near) for (let u = -11; u <= 11; u += 2.75) {
+      b.beam([u, 0, -0.1], [u, 1.7, -0.1], 0.09, 0.09, 5, M.post);
+      b.beam([u, 0, -2.2], [u, 4.6, -0.25], 0.07, 0.07, 5, M.post);
+    }
+    b.beam([-11.6, 1.5, -0.1], [11.6, 1.5, -0.1], 0.13, 0.13, 6, M.post);
+    b.resetTransform();
+  }
+  const b = near, box = (u, y0, v, w, h, deep, m) => b.rbox(at(u, v)[0], y + y0, at(u, v)[1], w, h, deep, yaw, m, { bottom: m });
+  box(0, 0, 2.6, 18, 0.03, 5.2, MARBLE);
+  box(0, 0.031, 4.4, 2.2, 0.015, 8, CARPET);
+  for (const u of [0, -4.1, 4.1]) {
+    box(u, 0.2, 0.49, 0.03, 3.3, 0.04, GOLD);
+    for (const s of [-1, 1]) {
+      box(u + s * 0.52, 1.9, 0.48, 0.66, 1.3, 0.03, facade.neon('#ffdf9e', 0.3));
+      box(u + s * 0.16, 1.25, 0.52, 0.05, 0.5, 0.07, GOLD);
+    }
+  }
+  for (const u of ATMS) {
+    box(u, 0, 0.55, 1.05, 2.3, 0.55, NAVY);
+    box(u, 1.25, 0.84, 0.66, 0.5, 0.03, facade.neon('#7fc8ff', 0.5));
+    box(u, 0.98, 0.9, 0.6, 0.05, 0.2, M.steel);
+    box(u, 1.95, 0.845, 0.9, 0.2, 0.03, GOLD);
+    city.colliders.addCircle(...at(u, 0.5), 0.55, y + 2.3, 'wall');
+  }
+  for (const u of [-3.1, 3.1]) {
+    const [x, z] = at(u, 5.6);
+    lathe(b, [x, y, z], 'y', [[0.42, 0], [0.5, 0.1], [0.62, 0.8], [0.56, 0.84], [0.5, 0.76]], 14, GOLD);
+    for (let k = 0; k < 9; k++) b.ellipsoid(x + Math.sin(k * 2.4) * 0.28, y + 1.05 + (k % 3) * 0.16, z + Math.cos(k * 2.4) * 0.28, 0.24, 0.26, 0.24, 7, 5, facade.awning(k % 3 ? '#4f8a4a' : '#d8394a'));
+    city.colliders.addCircle(x, z, 0.5, y + 1.2, 'pole');
+  }
+  for (const [u, v, power] of [[0, 4.6, 5], [-6.5, 5.6, 3.5], [6.5, 5.6, 3.5]]) {
+    const [x, z] = at(u, v);
+    city.lights.push({ x, y: y + 4.6, z, radius: 13, color: '#ffdca0', power });
+  }
+  // Two in uniform by the middle door.
+  for (const u of [-1.55, 1.55]) {
+    const [x, z] = at(u, 1.5);
+    city.seats.push({ x, y, z, yaw, kind: 'stand', role: 'cop', hours: [0, 24] });
+  }
+}
+
+return { ATMS, bankFront };
 })();
 const __m_world_circuit_js = (() => {
 // The motor circuit: tarmac, kerbs, tyre walls, garages with cars to take out, a grandstand, a gantry
@@ -23780,6 +23900,7 @@ const { dressPlaces } = __m_world_places_js;
 const { fillQuarters, tankFarm } = __m_world_quarters_js;
 const { farmland, inField, layFields, southland } = __m_world_countryside_js;
 const { funpark } = __m_world_funpark_js;
+const { bankFront, ATMS } = __m_world_bank_js;
 const { clearOfCircuit, raceTrack } = __m_world_circuit_js;
 const { fillSquares } = __m_world_squares_js;
 const { plantFar } = __m_world_groves_js;
@@ -25313,33 +25434,18 @@ function stands(parked) {
 }
 
 /** One of the towers downtown has a bank at its foot: a name, a gilded porch and cash machines. */
-const bankDoor = (doors) => doors.all.filter((q) => q.kind === 'lobby').sort((a, b) => Math.hypot(a.x - 30, a.z + 80) - Math.hypot(b.x - 30, b.z + 80))[0];
+const bankDoor = (doors) => doors.all.filter((q) => q.kind === 'lobby').sort((a, b) => Math.hypot(a.x - 8, a.z + 80) - Math.hypot(b.x - 8, b.z + 80))[0];
 const clubDoor = (doors) => doors.all.filter((q) => q.kind === 'warehouse').sort((a, b) => Math.hypot(a.x + 90, a.z + 330) - Math.hypot(b.x + 90, b.z + 330))[0];
 
 function openBank(city, doors) {
   const d = bankDoor(doors);
   if (!d) return null;
   Object.assign(d, { kind: 'bank', name: 'בנק המפרץ' });
-  const yaw = Math.atan2(d.nx, d.nz), b = city.near(d.x, d.z), y = groundHeight(d.x + d.nx, d.z + d.nz), at = (u, v) => [d.x + d.nz * u + d.nx * v, d.z - d.nx * u + d.nz * v], gold = facade.paint('#d9b04a', 0.25), dark = facade.paint('#1d2b3a', 0.35);
-  const box = (u, y0, v, w, h, deep, m) => b.rbox(at(u, v)[0], y + y0, at(u, v)[1], w, h, deep, yaw, m, { bottom: m });
-  box(0, 3.35, 0.7, 6.4, 0.24, 1.5, dark);
-  box(0, 3.3, 1.42, 6.5, 0.34, 0.08, gold);
-  board(city, at(0, 1.05)[0], y + 4.05, at(0, 1.05)[1], yaw, 6, 6);
-  for (const u of [-2.9, 2.9]) {
-    const [x, z] = at(u, 1.15);
-    b.cylinder(x, y, z, 0.2, 0.17, 3.35, 14, gold, false);
-    b.cylinder(x, y, z, 0.3, 0.3, 0.22, 14, dark);
-    city.colliders.addCircle(x, z, 0.24, y + 3.3, 'pole');
-  }
-  for (const u of [-4.3, -5.4]) {
-    box(u, 0, 0.32, 0.86, 1.95, 0.5, dark);
-    box(u, 1.2, 0.58, 0.56, 0.42, 0.03, facade.neon('#7fc8ff', 0.5));
-    box(u, 0.95, 0.6, 0.5, 0.05, 0.16, M.steel);
-    box(u, 1.72, 0.585, 0.7, 0.14, 0.03, gold);
-  }
-  city.colliders.addCircle(...at(-4.85, 0.3), 0.8, y + 1.9, 'wall');
-  const [lx, lz] = at(0, 1.6);
-  city.lights.push({ x: lx, y: y + 3, z: lz, radius: 11, color: '#ffdca0', power: 10 });
+  // Its neighbours on either side open into the same hall.
+  for (const q of doors.all) if (q !== d && q.nx === d.nx && q.nz === d.nz && Math.hypot(q.x - d.x, q.z - d.z) < 9) Object.assign(q, { kind: 'bank', name: d.name, id: d.id });
+  const ix = d.x - d.nx * 6, iz = d.z - d.nz * 6, top = city.colliders.all.filter((r) => r.kind === 'box' && ix > r.minX && ix < r.maxX && iz > r.minZ && iz < r.maxZ).sort((p, q) => q.top - p.top)[0];
+  bankFront(city, d, top && { x0: top.minX, x1: top.maxX, z0: top.minZ, z1: top.maxZ, x: (top.minX + top.maxX) / 2, z: (top.minZ + top.maxZ) / 2, y: top.top });
+  d.atms = ATMS.map((u) => ({ x: d.x + d.nz * u + d.nx * 1.5, z: d.z - d.nx * u + d.nz * 1.5 }));
   return d;
 }
 
@@ -26606,7 +26712,7 @@ function defaultSave() {
     laps: { best: 0, medals: [] },
     base: { jumps: 0, best: 0 }, // off roofs: how many, and the nearest to the middle
     hour: 17.2,
-    stats: { playTime: 0, distance: 0, kills: 0, arrests: 0, deaths: 0, topSpeed: 0, taxiFares: 0, events: 0 },
+    stats: { playTime: 0, distance: 0, kills: 0, arrests: 0, deaths: 0, topSpeed: 0, taxiFares: 0, events: 0, evaded: 0 },
   };
 }
 
@@ -28788,9 +28894,70 @@ function stepFerryRiders(world) {
 
 return { stepFerryRiders };
 })();
+const __m_sim_hiding_js = (() => {
+// The ways of not being found that have nothing to do with how far one has run: a doorway, a crowd, a
+// bush, a bench, other clothes, another car, a train. Each makes whoever is looked for harder to know
+// (`factor` of how far off they would be known), and lets the trail go cold faster (`cold`).
+
+const { speedOf } = __m_sim_vehicle_js;
+const { WEAPONS } = __m_sim_combat_js;
+
+const TALL = new Set(['wheat', 'sunflower', 'maize']);
+const SHRUBS = new Set(['bush', 'treeC', 'creeper', 'bougainvillea']);
+
+/** What somebody looks like, as far as a description over the radio goes. */
+const described = (look) => [look.top, look.pants, look.hair, look.hat].join('|');
+
+/** Is there nothing about the player that would catch the eye? */
+const inconspicuous = (p) => WEAPONS[p.weapon]?.melee && !p.aiming && !(p.firing > 0) && !p.dead;
+
+function crowdAbout(world, p) {
+  let n = 0;
+  for (const a of world.actors) {
+    if (a === p || a.dead || a.removed || a.vehicle) continue;
+    const { ai } = a;
+    if (ai?.type === 'sit' ? ai.seat.kind === 'flat' : ai?.type !== 'ped' || ['flee', 'cower', 'fight'].includes(ai.state)) continue;
+    if ((a.x - p.x) ** 2 + (a.z - p.z) ** 2 < 49 && Math.abs(a.y - p.y) < 2) n++;
+  }
+  return n;
+}
+
+const OPEN = { kind: null, factor: 1, cold: 1 };
+
+/** How well the player is hidden just now: { kind, text, factor, cold }; `kind` null is not at all. */
+function hiding(world) {
+  const { player: p, wanted: w } = world, v = p.vehicle;
+  if (world.room) return { kind: 'inside', text: 'בתוך בניין', factor: 0, cold: 2 };
+  if (v) {
+    if (w.known === undefined || w.known === v.id || p.firing > 0) return OPEN;
+    const still = speedOf(v) < 0.6;
+    return still ? { kind: 'parked', text: 'יושב ברכב חונה', factor: 0.24, cold: 1.5 } : { kind: 'car', text: 'ברכב אחר', factor: 0.45, cold: 1.25 };
+  }
+  if (!inconspicuous(p)) return OPEN;
+  if (p.held) {
+    const ride = p.seat?.kind;
+    if (ride === 'ride' || world.aboard) return { kind: 'aboard', text: 'בין הנוסעים', factor: 0.14, cold: 2 };
+    if (['bench', 'chair', 'lie'].includes(ride)) return { kind: 'seat', text: 'יושב כמו כולם', factor: 0.28, cold: 1.3 };
+  }
+  if (p.swimming) return { kind: 'water', text: 'בתוך המים', factor: 0.4, cold: 1.2 };
+  if (p.crouch) {
+    for (const prop of world.propsNear(p.x, p.z, 1.9)) if (SHRUBS.has(prop.type)) return { kind: 'bush', text: 'בתוך השיח', factor: 0.13, cold: 1.5 };
+    if (world.city.crops?.some((f) => TALL.has(f.kind) && p.x > f.x0 && p.x < f.x1 && p.z > f.z0 && p.z < f.z1)) return { kind: 'field', text: 'בתוך השדה', factor: 0.12, cold: 1.5 };
+  }
+  if ((p.speed || 0) < 2.7 && crowdAbout(world, p) >= 3) return { kind: 'crowd', text: 'נטמע בקהל', factor: 0.34, cold: 1.5 };
+  if (w.looked && w.looked !== described(p.look)) return { kind: 'clothes', text: 'בבגדים אחרים', factor: 0.42, cold: 1.4 };
+  // They are after a car, and here is somebody walking.
+  if (w.known > 0) return { kind: 'foot', text: 'עזבת את הרכב', factor: 0.55, cold: 1.1 };
+  return OPEN;
+}
+
+return { described, hiding };
+})();
 const __m_sim_police_js = (() => {
 // Wanted level, police response and arrest. Five stars, each adding something new:
-// 1 officers try to arrest, 2 they shoot, 3 roadblocks, 4 helicopter and tactical vans, 5 the helicopter opens fire.
+// 1 and 2 officers try to arrest, and shoot only at somebody who shoots, 3 roadblocks, 4 helicopter and
+// tactical vans, and they shoot first, 5 the helicopter opens fire. Who has been lost sight of is not
+// known again at a glance: see notices(), and hiding.js for what makes it harder.
 
 const { createVehicle, forwardSpeed, speedOf } = __m_sim_vehicle_js;
 const { createActor } = __m_sim_actor_js;
@@ -28799,21 +28966,26 @@ const { copLook } = __m_sim_looks_js;
 const { yawTo, wrapAngle, clamp, damp, dampAngle } = __m_core_math_js;
 const { groundHeight, isWater } = __m_world_terrain_js;
 const { standable } = __m_sim_pavements_js;
+const { hiding, described } = __m_sim_hiding_js;
 
 const CRIME_HEAT = {
   vandalism: 6, hitrun: 9, assault: 7, gunfire: 4, kill: 22, copHit: 20, copKill: 45, carjack: 10, vehicle: 14, explosion: 30, runover: 10, theft: 3, trespass: 12,
 };
-const LEVELS = [8, 30, 70, 140, 260];
-const CRUISERS = [0, 1, 2, 3, 3, 4];
-const TACTICAL = [0, 0, 0, 0, 1, 2];
+const LEVELS = [10, 38, 90, 175, 300];
+const CRUISERS = [0, 1, 2, 2, 3, 4];
+const TACTICAL = [0, 0, 0, 0, 1, 1];
+const VIOLENT = new Set(['gunfire', 'kill', 'copHit', 'copKill', 'explosion']);
+const CALM_AFTER = 13; // seconds without violence after which they would rather arrest than shoot
 
 function createWanted() {
-  return { level: 0, heat: 0, seen: false, lastX: 0, lastZ: 0, unseen: 0, busted: 0, spawnTimer: 0, roadblockTimer: 8, gunfireHeat: 0, arrived: false };
+  return { level: 0, heat: 0, seen: false, lastX: 0, lastZ: 0, unseen: 0, busted: 0, spawnTimer: 0, roadblockTimer: 8, gunfireHeat: 0, arrived: false, alert: 0, violent: -99, lastShot: -9, hidden: null, looked: null, refuge: false };
 }
 
-const evadeTime = (level) => 7 + level * 4;
+const evadeTime = (level) => 5 + level * 2.6;
 /** How far from where the suspect was last seen the search has spread after `unseen` seconds. */
-const searchRadius = (w) => Math.min(120, 45 + w.level * 6 + w.unseen * 2.2);
+const searchRadius = (w) => Math.min(105, 38 + w.level * 6 + w.unseen * 2);
+/** Do they shoot? Always from four stars on, and before that only at somebody who lately did. */
+const shootsToKill = (world) => world.wanted.level >= 4 || (world.wanted.level >= 2 && world.time - world.wanted.violent < CALM_AFTER);
 
 const levelFor = (heat) => LEVELS.reduce((level, need, i) => (heat >= need ? i + 1 : level), 0);
 const targetOf = (world) => world.player.vehicle || world.player;
@@ -28840,7 +29012,9 @@ function reportCrime(world, kind, x, z, { force = false } = {}) {
     if (w.gunfireHeat >= 24) amount = 0;
     w.gunfireHeat += amount;
   }
-  w.heat = Math.min(320, w.heat + amount);
+  w.heat = Math.min(360, w.heat + amount);
+  w.refuge = false;
+  if (VIOLENT.has(kind)) w.violent = world.time;
   let level = Math.max(w.level, levelFor(w.heat));
   if (kind === 'copHit') level = Math.max(level, 2);
   if (kind === 'copKill') level = Math.max(level, 3);
@@ -28864,7 +29038,9 @@ function setWanted(world, level) {
   w.heat = level ? LEVELS[level - 1] + 1 : 0;
   w.unseen = 0;
   w.busted = 0;
-  w.spawnTimer = 0.5;
+  w.alert = 1;
+  w.refuge = false;
+  w.spawnTimer = 1.5;
   const t = targetOf(world);
   w.lastX = t.x;
   w.lastZ = t.z;
@@ -28880,19 +29056,24 @@ function clearWanted(world, reason = 'clear') {
   w.busted = 0;
   w.unseen = 0;
   w.seen = false;
+  w.hidden = null;
+  w.looked = null;
+  w.known = undefined;
+  w.refuge = false;
   world.emit('wantedCleared', { reason });
 }
 
 /**
  * How far off the police would know the suspect. Less by night and in the rain, much less for somebody
- * crouching, and less than half as far once they sit in another car than the one that is looked for.
+ * crouching, and less again for whoever has found a way to hide. Not while they are being watched: to
+ * step into a crowd under the eyes of an officer is no use.
  */
 function sightRange(world) {
-  const { wanted: w, player: p, env } = world, t = targetOf(world);
-  let range = 50 + w.level * 7;
+  const { wanted: w, player: p, env } = world;
+  let range = 42 + w.level * 6;
   range *= 1 - (env?.night || 0) * 0.25 - (env?.rain || 0) * 0.2;
   if (!p.vehicle && p.crouch) range *= 0.55;
-  if (w.known !== undefined && w.known !== (p.vehicle ? t.id : -1) && !(p.firing > 0)) range *= 0.45;
+  if (w.hidden?.kind && w.unseen > 0.8) range *= w.hidden.factor;
   return range;
 }
 
@@ -28930,13 +29111,21 @@ function stepPolice(world, dt) {
   }
 
   // Who can see the suspect?
+  w.hidden = hiding(world);
   const range = sightRange(world), t = targetOf(world);
-  let seen = false;
-  for (const v of cruisers) if (!v.destroyed && v.driver && notices(world, v, range)) seen = true;
-  for (const a of officers) if (!a.dead && !a.vehicle && notices(world, a, range)) seen = true;
-  if (heli && !heli.destroyed && canSee(world, heli, Math.min(100, range * 1.3))) seen = true;
-  w.seen = seen;
+  let nearest = Infinity;
+  const spots = (u) => (nearest = Math.min(nearest, Math.hypot(u.x - t.x, u.z - t.z)));
+  for (const v of cruisers) if (!v.destroyed && v.driver && notices(world, v, range)) spots(v);
+  for (const a of officers) if (!a.dead && !a.vehicle && notices(world, a, range)) spots(a);
+  if (heli && !heli.destroyed && canSee(world, heli, Math.min(90, range * 1.2))) spots(heli);
+  // Somebody who is being followed stays known. Once lost it takes a good look to be sure again: a
+  // moment from close by, a few seconds from the other end of the street.
+  const glimpsed = (w.glimpsed = nearest < Infinity), sure = w.unseen < 0.8;
+  w.alert = glimpsed ? Math.min(1, w.alert + (sure ? 9 : (1 + w.level * 0.16) / (0.35 + 2.6 * (nearest / (range || 1)))) * dt) : Math.max(0, w.alert - dt * 0.45);
+  const seen = (w.seen = glimpsed && (sure || w.alert >= 1));
   if (seen) {
+    w.alert = 1;
+    w.looked = described(world.player.look);
     w.lastX = t.x;
     w.lastZ = t.z;
     w.unseen = 0;
@@ -28950,18 +29139,34 @@ function stepPolice(world, dt) {
     // Well outside of where they are looking the trail goes cold twice as fast; for somebody who has not
     // even left the spot, hardly at all.
     const gone = Math.hypot(t.x - w.lastX, t.z - w.lastZ);
-    w.unseen += gone < 28 ? dt * 0.25 : enRoute ? dt * 0.5 : gone > searchRadius(w) + 30 ? dt * 2 : dt;
+    // Hiding helps once they are there to look, and less right where they are looking; before that they have only an address to go to.
+    w.unseen += glimpsed ? 0 : !w.arrived ? dt * (gone < 22 ? 0.12 : enRoute ? 0.5 : 0.8) : w.hidden.kind && w.unseen > 0.8 ? dt * w.hidden.cold * (gone < 22 && w.hidden.factor > 0.2 ? 0.45 : 1) : gone < 22 ? dt * 0.35 : gone > searchRadius(w) + 30 ? dt * 2 : dt;
     if (w.unseen > evadeTime(w.level)) {
       clearWanted(world, 'evaded');
       return;
     }
   }
 
+  // A car that gets no nearer from a long way off is no help, whether it stands in the traffic or
+  // goes back and forth at a wall: another is sent, and this one goes home.
+  for (const v of cruisers) {
+    const { ai } = v, far = Math.hypot(v.x - w.lastX, v.z - w.lastZ);
+    if (ai.blocker || !v.driver) continue;
+    if (far < 45 || far < (ai.got ?? Infinity) - 5 || far > (ai.got ?? 0) + 60) {
+      ai.got = far;
+      ai.lag = 0;
+    } else ai.lag = (ai.lag || 0) + dt;
+    if (ai.lag > 7 && ai.lag - dt <= 7) w.spawnTimer = Math.min(w.spawnTimer, 0.5);
+    if (ai.lag > 14 && !world.inView(v.x, v.z)) {
+      world.removeActor(v.driver);
+      world.removeVehicle(v);
+    }
+  }
   w.spawnTimer -= dt;
   if (w.spawnTimer <= 0) {
     // Reinforcements while they have somebody in sight; in a search only a car now and then.
-    w.spawnTimer = seen || !w.arrived ? 5 - w.level * 0.4 : 14 - w.level;
-    const active = cruisers.filter((v) => !v.destroyed && v.driver);
+    w.spawnTimer = seen || !w.arrived ? 8 - w.level * 0.7 : 20 - w.level * 1.5;
+    const active = cruisers.filter((v) => !v.destroyed && !v.removed && v.driver && !(v.ai.lag > 7));
     const vans = active.filter((v) => v.type === 'swat').length;
     if (vans < TACTICAL[w.level]) spawnCruiser(world, 'swat');
     else if (active.length - vans < CRUISERS[w.level]) spawnCruiser(world, 'police');
@@ -28970,7 +29175,7 @@ function stepPolice(world, dt) {
   if (w.level >= 3) {
     w.roadblockTimer -= dt;
     if (w.roadblockTimer <= 0 && world.player.vehicle && speedOf(world.player.vehicle) > 12) {
-      w.roadblockTimer = 22;
+      w.roadblockTimer = 34;
       spawnRoadblock(world);
     }
   }
@@ -28979,6 +29184,17 @@ function stepPolice(world, dt) {
   for (const a of officers) stepOfficer(world, a, dt);
   if (heli) flyHeli(world, heli, dt);
   trackArrest(world, officers, cruisers, dt);
+}
+
+/** In a building that was entered unseen the search goes on outside, and comes to nothing. */
+function stepRefuge(world, dt) {
+  const w = world.wanted;
+  if (!w.level || !w.refuge) return;
+  w.hidden = hiding(world);
+  w.seen = w.glimpsed = false;
+  w.alert = 0;
+  w.unseen += dt * w.hidden.cold;
+  if (w.unseen > evadeTime(w.level)) clearWanted(world, 'evaded');
 }
 
 function standDown(world, cruisers, officers, heli, dt) {
@@ -29268,7 +29484,7 @@ function stepOfficer(world, a, dt) {
   const dx = tx - a.x, dz = tz - a.z;
   const d = Math.hypot(dx, dz);
   const los = d < 70 && canSee(world, a, 70);
-  const lethal = w.level >= 2;
+  const lethal = shootsToKill(world);
   const standoff = lethal ? (a.weapon === 'shotgun' ? 8 : 17) : 1.5;
   ai.stuck += dt;
   if (ai.stuck > 0.7) {
@@ -29294,10 +29510,11 @@ function stepOfficer(world, a, dt) {
     a.aiming = true;
     a.faceYaw = yawTo(dx, dz);
     ai.shot -= dt;
-    if (ai.shot <= 0) {
-      ai.shot = (a.weapon === 'rifle' ? 0.32 : 0.95) + world.rng() * 0.6;
+    if (ai.shot <= 0 && world.time - w.lastShot > (w.level >= 4 ? 0.16 : 0.32)) {
+      w.lastShot = world.time; // they take turns
+      ai.shot = (a.weapon === 'rifle' ? 0.5 : 1.3) + world.rng() * 0.8;
       // Inaccuracy shrinks with stars; moving targets are harder.
-      const error = (1.55 - w.level * 0.16) * (0.5 + d * 0.035) * (1 + Math.min(speedOf(t), 25) * 0.06);
+      const error = (2 - w.level * 0.18) * (0.5 + d * 0.035) * (1 + Math.min(speedOf(t), 25) * 0.06);
       fire(world, a, t.x + (world.rng() - 0.5) * error, t.y + 1.1 + (world.rng() - 0.5) * error * 0.7, t.z + (world.rng() - 0.5) * error);
     }
   }
@@ -29375,14 +29592,14 @@ function trackArrest(world, officers, cruisers, dt) {
       holding = cruisers.filter((v) => v.driver && !v.destroyed && speedOf(v) < 2 && Math.hypot(v.x - t.x, v.z - t.z) < 6).length >= 2;
     }
   }
-  w.busted = clamp(w.busted + (holding ? dt / 2.3 : -dt * 0.8), 0, 1);
+  w.busted = clamp(w.busted + (holding ? dt / 3 : -dt * 0.9), 0, 1);
   if (w.busted >= 1) {
     w.busted = 0;
     world.emit('busted', {});
   }
 }
 
-return { CRIME_HEAT, createWanted, evadeTime, searchRadius, reportCrime, setWanted, clearWanted, canSee, stepPolice, spawnCruiser, stepSpikes, wayRound };
+return { CRIME_HEAT, createWanted, evadeTime, searchRadius, shootsToKill, reportCrime, setWanted, clearWanted, canSee, stepPolice, stepRefuge, spawnCruiser, stepSpikes, wayRound };
 })();
 const __m_sim_quarrels_js = (() => {
 // Drivers whose car has been hit do not all just drive on. Some stop, get out, look at the damage and
@@ -30681,6 +30898,7 @@ const __m_sim_world_js = (() => {
 // The simulation: owns every entity, advances them in a fixed order and turns raw events
 // into consequences (fear, crimes, damage). It never touches the DOM, audio or the GPU.
 
+const { onWheels } = __m_sim_suspension_js;
 const { createActor, stepActor, collideActorVehicle, separateActors, damageActor, knockDown } = __m_sim_actor_js;
 const { stepVehicle, collideVehicles, speedOf, damageVehicle } = __m_sim_vehicle_js;
 const { FENCES } = __m_gfx_models_props_js;
@@ -30690,20 +30908,20 @@ const { stepFerryRiders } = __m_sim_ferryRiders_js;
 const { maybeQuarrel, stepQuarrels } = __m_sim_quarrels_js;
 const { stepPeds, scare, provoke, pedAi, isResting, giveWay } = __m_sim_peds_js;
 const { nearestLoop } = __m_sim_pavements_js;
-const { stepPolice, createWanted, reportCrime } = __m_sim_police_js;
+const { stepPolice, stepRefuge, createWanted, reportCrime } = __m_sim_police_js;
 const { stepGoons, alertGoons } = __m_sim_goons_js;
 const { stepPlayer, emptyIntent } = __m_sim_playerControl_js;
 const { stepPopulation, createPopulation } = __m_sim_population_js;
 const { stepProjectiles, explode, raycast, giveWeapon, WEAPONS } = __m_sim_combat_js;
 const { PLAYER_LOOK } = __m_sim_looks_js;
 const { POI } = __m_world_layout_js;
-const { groundHeight, setIndoors } = __m_world_terrain_js;
+const { groundHeight, setIndoors, isWater } = __m_world_terrain_js;
 const { makeRng } = __m_core_util_js;
 
 const PROP_CELL = 24;
 const isCivilian = (a) => a.kind === 'ped' || a.kind === 'driver';
 
-const PLAYER_HEALTH = 200; // about twice what anybody else can take
+const PLAYER_HEALTH = 280; // nearly three times what anybody else can take
 
 class World {
   constructor(city, env, seed = 7) {
@@ -30984,7 +31202,7 @@ class World {
     if (!this.room) {
       stepTraffic(this, dt);
       stepPolice(this, dt);
-    }
+    } else stepRefuge(this, dt);
     stepPeds(this, dt);
     stepGoons(this, dt);
     stepQuarrels(this, dt);
@@ -31007,6 +31225,11 @@ class World {
       const flownByPolice = v.role === 'police' && v.def.kind === 'heli';
       if (onRails || flownByPolice || v.sleeping || v.scripted) continue;
       stepVehicle(v, dt, this);
+      // Whatever has put it under the ground, it does not stay there.
+      if (v.y < -1 || v.onGround === false) {
+        const floor = groundHeight(v.x, v.z);
+        if (v.y < floor - 1.5 && onWheels(v.def) && !isWater(v.x, v.z)) Object.assign(v, { y: floor, vy: 0 });
+      }
       if (!v.driver && v.role === 'parked' && speedOf(v) < 0.08 && Math.abs(v.r) < 0.05 && v.onGround && v.def.kind === 'car') {
         v.idle = (v.idle || 0) + dt;
         if (v.idle > 1.5) {
@@ -31200,7 +31423,7 @@ class World {
     if (p.hurt > 0) p.calm = 0;
     else p.calm = (p.calm || 0) + dt;
     // Left in peace the player recovers completely: quickly out of danger, then at leisure.
-    if (p.calm > 7 && p.health < p.maxHealth) p.health = Math.min(p.maxHealth, p.health + dt * (p.health < p.maxHealth * 0.5 ? 7 : 3));
+    if (p.calm > 5 && p.health < p.maxHealth) p.health = Math.min(p.maxHealth, p.health + dt * (p.health < p.maxHealth * 0.5 ? 14 : 6));
     const w = this.wanted;
     if (!w.level) {
       w.heat = Math.max(0, w.heat - dt * 1.2);
@@ -36140,7 +36363,7 @@ const { taxiFor } = __m_sim_population_js;
 
 const HOURS = (h) => String(Math.floor(h)).padStart(2, '0') + ':' + String(Math.floor((h % 1) * 60)).padStart(2, '0');
 const DOORS = { grocery: 'grocery', cafe: 'cafe', cinema: 'cinema', hotel: 'hotel', barber: 'barber', clothes: 'clothes', books: 'books', records: 'records', atm: 'grocery' };
-const NAMED = { bank: 'בנק המפרץ', club: 'מועדון סטטיק', beach: 'הטיילת', park: 'פארק האגם', island: 'המגדלור', fuel: 'תחנת הדלק', circuit: 'מסלול המפרץ', fair: 'הגלגל הענק', golf: 'מטווח הגולף', hoop: 'מגרש הכדורסל', rail: 'תחנת הרכבת', village: 'הכפר', port: 'נמל המטענים', airfield: 'שדה התעופה', heli: 'מנחת המסוקים', atm: 'הכספומט במכולת' };
+const NAMED = { bank: 'בנק המפרץ', club: 'מועדון סטטיק', beach: 'הטיילת', park: 'פארק האגם', island: 'המגדלור', fuel: 'תחנת הדלק', circuit: 'מסלול המפרץ', funpark: 'לונה פארק המפרץ', clothes: 'חנות הבגדים', barber: 'המספרה', grocery: 'המכולת', cinema: 'הקולנוע', hotel: 'המלון', cafe: 'בית הקפה', fair: 'הגלגל הענק', golf: 'מטווח הגולף', hoop: 'מגרש הכדורסל', rail: 'תחנת הרכבת', village: 'הכפר', port: 'נמל המטענים', airfield: 'שדה התעופה', heli: 'מנחת המסוקים', atm: 'הכספומט במכולת' };
 
 class Talk {
   constructor(game) {
@@ -36214,7 +36437,7 @@ class Talk {
       const doors = world.city.doors.all, kind = DOORS[id], near = (list) => list.slice().sort((a, b) => Math.hypot(a.x - p.x, a.z - p.z) - Math.hypot(b.x - p.x, b.z - p.z))[0];
       const at = kind ? near(doors.filter((d) => d.kind === kind)) : {
         bank: world.city.bank, club: world.city.club, police: POI.police, hospital: POI.hospital, market: POI.market, garage: near([POI.garage, POI.garage2]), guns: near([POI.gunshop, POI.gunshop2]), park: { x: LAKE.x - 44, z: LAKE.z - 80 }, beach: { x: 440, z: Math.max(-300, Math.min(500, p.z)) }, airfield: { x: -260, z: 632 }, heli: POI.helipad,
-        island: { x: 742, z: 0 }, cityhall: POI.cityHall, fuel: { x: GROUNDS.fuel[0], z: GROUNDS.fuel[1] - 4 }, circuit: { x: -90, z: -700 }, marina: POI.marina, fair: { x: 480, z: 230 }, rail: near(world.city.monorail), hoop: near(world.city.hoops), golf: world.city.golf && { x: world.city.golf.bays[0], z: world.city.golf.z }, village: { x: -660, z: -60 }, port: { x: 330, z: -400 }, home: POI.safehouse,
+        island: { x: 742, z: 0 }, cityhall: POI.cityHall, fuel: { x: GROUNDS.fuel[0], z: GROUNDS.fuel[1] - 4 }, circuit: { x: -90, z: -700 }, funpark: { x: -640, z: 626 }, marina: POI.marina, fair: { x: 480, z: 230 }, rail: near(world.city.monorail), hoop: near(world.city.hoops), golf: world.city.golf && { x: world.city.golf.bays[0], z: world.city.golf.z }, village: { x: -660, z: -60 }, port: { x: 330, z: -400 }, home: POI.safehouse,
       }[id];
       if (!at) return null;
       const dx = at.x - p.x, dz = at.z - p.z, dist = Math.hypot(dx, dz), east = Math.abs(dx) > Math.abs(dz) * 0.45, south = Math.abs(dz) > Math.abs(dx) * 0.45;
@@ -37889,9 +38112,8 @@ class Interactions {
     }
     const { bank } = world.city;
     if (bank && (!best || best.label === 'לדבר')) {
-      // The two machines in the wall beside the porch.
-      const mx = bank.x - bank.nz * 4.85 + bank.nx * 1.3, mz = bank.z + bank.nx * 4.85 + bank.nz * 1.3;
-      if (Math.hypot(mx - p.x, mz - p.z) < 1.8) best = { label: 'כספומט', run: () => host.openPanel(() => bankMenu(host)) };
+      // The two machines between the doors.
+      if (bank.atms.some((q) => Math.hypot(q.x - p.x, q.z - p.z) < 1.5)) best = { label: 'כספומט', run: () => host.openPanel(() => bankMenu(host)) };
     }
     const pad = world.city.balloon;
     if (pad && Math.hypot(pad.x - p.x, pad.z - p.z) < 4.6 && (!best || best.label === 'לדבר' || /אוכל/.test(best.label))) best = { label: 'לעלות בכדור הפורח · $12', run: () => this.pay(12) && this.lift(pad) };
@@ -38306,6 +38528,9 @@ class Interactions {
   update(dt) {
     const p = this.world.player;
     this.still = p.speed < 0.3 && !p.vehicle ? this.still + dt : 0;
+    // Carried along among others, which is a good place not to be found in.
+    const { ride } = this;
+    this.world.aboard = Boolean(p.held && ride && (ride.bus || ride.ferry || ride.balloon || ride.round || ride.wheel || ride.park || ride.rail?.train));
     if (!p.held) return;
     if (p.dead) {
       p.held = false;
@@ -39786,7 +40011,10 @@ class Indoors {
 
   enter(door) {
     const { host, world } = this;
-    if (world.wanted.level) return host.toast('נעלו את הדלת. המשטרה ברחוב', 2.4);
+    const w = world.wanted;
+    // Nobody lets in somebody with the police at their heels; who has shaken them off can wait in there.
+    if (w.level && (w.seen || w.unseen < 1.2)) return host.toast('השוטרים רואים אותך. אבד אותם לרגע, ואז היכנס', 2.8);
+    w.refuge = w.level > 0;
     const room = buildRoom(door.kind, (Number(door.id) || 4) + 1, door.lift), p = world.player;
     world.goIndoors(room, { x: door.x + door.nx * 1.05, z: door.z + door.nz * 1.05, yaw: Math.atan2(door.nx, door.nz) });
     this.room = room;
@@ -40259,6 +40487,8 @@ function newsMenu(game, back) {
     title: 'מה חדש',
     subtitle: 'בחירה בפריט שיש לו מקום מסמנת אותו במפה',
     items: [
+      { label: 'בנק המפרץ', hint: 'חזית עמודים ואותיות זהב על הגג. להפקיד, למשוך, או לשדוד', action: go(8, -70) },
+      { label: 'להתחמק בחוכמה', hint: 'להיכנס לבניין, להיטמע בקהל, לכרוע בשיח, להחליף בגדים או רכב. ושוטרים יורים רק במי שיורה' },
       { label: 'לונה פארק המפרץ', hint: 'רכבת הרים, ספינה, נדנדות ומגדל נפילה. V בזמן נסיעה: מבט מהמושב', action: go(-640, 628) },
       { label: 'לדבר עם כולם', hint: 'לחץ Y או E ליד אדם וכתוב מה שתרצה. לכל אחד אופי, זיכרון וסודות', action: () => game.resume() },
       { label: 'כסף עם משמעות', hint: 'בנק, צוות לשוד, שוחד, שדרוג עסקים ומחבואים. הכול בטלפון: T', action: () => game.menu.show(() => propertyMenu(game, () => game.menu.show(() => newsMenu(game, back))), { kind: 'shop' }) },
@@ -40631,6 +40861,23 @@ function dealerMenu(game) {
 }
 
 /** Whoever can be rung up: the garage, a taxi, and Noa. */
+/** Where one might want to go, the nearest of each, with how far it is. */
+const PLACES = ['bank', 'garage', 'guns', 'clothes', 'hospital', 'police', 'airfield', 'funpark', 'market', 'fair', 'club', 'circuit', 'marina', 'cityhall', 'golf', 'cinema', 'barber', 'grocery', 'park', 'island', 'village', 'home'];
+function navigationMenu(game, back) {
+  const { find } = game.talk.knowledge(null), p = game.world.player;
+  const spots = PLACES.map((id) => find(id)).filter(Boolean);
+  return {
+    title: 'ניווט',
+    subtitle: 'בחירה מסמנת מסלול במפה',
+    items: [
+      ...spots.map((s, i) => ({ label: s.name, value: s.dist < 1000 ? `${Math.round(s.dist / 10) * 10} מ׳` : `${(s.dist / 1000).toFixed(1)} ק״מ`, primary: !i, action: () => { game.waypoint = { x: s.x, z: s.z }; game.routeTimer = 0; game.resume(); game.toast(`${s.name} מסומן במפה`, 2.4); } })),
+      (game.waypoint && p) && { label: 'למחוק את הסימון', action: () => { game.waypoint = null; game.routeTimer = 0; game.resume(); } },
+      { label: 'חזרה', action: back },
+    ].filter(Boolean),
+    back,
+  };
+}
+
 function phoneMenu(game, back = () => game.resume()) {
   const again = () => game.menu.show(() => phoneMenu(game, back), { kind: 'shop' });
   const { cars, save, world } = game, busy = Boolean(game.missions.active) || Boolean(game.activities.race) || world.wanted.level > 0, next = game.missions.nextAvailable(save.missions);
@@ -40638,6 +40885,7 @@ function phoneMenu(game, back = () => game.resume()) {
     title: 'טלפון',
     subtitle: `${world.env.clock()} · ${formatMoney(save.money)}${busy ? ' · עכשיו אי אפשר להזמין' : ''}`,
     items: [
+      { label: 'ניווט', hint: 'בנק, מוסך, נשק, שדה תעופה, לונה פארק ועוד', primary: true, action: () => game.menu.show(() => navigationMenu(game, again), { kind: 'shop' }) },
       ...save.owned.map((record) => {
         const fee = record.wrecked ? Math.round((PRICES[record.type] * 0.12) / 10) * 10 : 40, here = cars.about(record) === world.player.vehicle && world.player.vehicle;
         return {
@@ -40747,7 +40995,7 @@ function creditsMenu(game) {
   };
 }
 
-return { titleMenu, pauseMenu, settingsMenu, controlsMenu, missionsMenu, statsMenu, gunShopMenu, garageMenu, tuneMenu, dealerMenu, phoneMenu, taxiMenu, homeMenu, failedMenu, creditsMenu };
+return { titleMenu, pauseMenu, settingsMenu, controlsMenu, missionsMenu, statsMenu, gunShopMenu, garageMenu, tuneMenu, dealerMenu, navigationMenu, phoneMenu, taxiMenu, homeMenu, failedMenu, creditsMenu };
 })();
 const __m_game_game_js = (() => {
 // Orchestrates one running game: state machine, fixed-step simulation, events, camera,
@@ -40797,6 +41045,14 @@ const { clamp, clamp01, yawTo } = __m_core_math_js;
 
 const STEP = 1 / 60;
 const linearColor = { '#ffd23f': [3.2, 2.2, 0.3], '#ff5468': [3.4, 0.5, 0.7], '#44e0ff': [0.5, 2.6, 3.4], '#41e2d0': [0.4, 2.8, 2.4], '#2b7a99': [0.2, 0.8, 1.1], '#c29bff': [2, 1.3, 3.2] };
+
+/** How the search stands, for the corner of the screen: a few words, how full the bar is, and a mood. */
+function hunted(w) {
+  if (w.seen) return { text: 'רואים אותך', share: 1, mood: 'seen' };
+  if (w.glimpsed && w.alert > 0.08) return { text: 'מישהו מסתכל עליך', share: w.alert, mood: 'alert' };
+  const { text, cold } = w.hidden?.kind ? w.hidden : { text: 'מחפשים אותך', cold: 1 }, left = Math.max(0, evadeTime(w.level) - w.unseen);
+  return { text: `${text} · ${Math.ceil(left / cold)}`, share: left / evadeTime(w.level), mood: w.hidden?.kind ? 'hidden' : 'search' };
+}
 
 class Game {
   constructor(parts) {
@@ -41263,6 +41519,8 @@ class Game {
     }
     for (const m of this.street.markers()) icons.push({ kind: 'event', x: m.x, z: m.z, sticky: true });
     for (const s of SHOP_POINTS) icons.push({ kind: s.kind, x: s.x, z: s.z });
+    const { bank } = this.world.city; // always to be found
+    if (bank) icons.push({ kind: 'bank', x: bank.x, z: bank.z, sticky: true });
     if (full) {
       for (const r of RACES) icons.push({ kind: 'race', x: r.points[0][0], z: r.points[0][1] });
       const { city } = this.world;
@@ -41274,7 +41532,6 @@ class Game {
       for (const s of city.fishing) if (!icons.some((o) => o.kind === 'fish' && Math.hypot(o.x - s.x, o.z - s.z) < 40)) icons.push({ kind: 'fish', x: s.x, z: s.z });
       icons.push({ kind: 'fair', x: city.ferris.x, z: city.ferris.z }, { kind: 'fair', x: city.funpark.gate.x, z: city.funpark.gate.z });
       for (const s of RIDES) icons.push({ kind: 'ride', x: s.x, z: s.z });
-      if (city.bank) icons.push({ kind: 'bank', x: city.bank.x, z: city.bank.z });
       if (city.balloon) icons.push({ kind: 'balloon', x: city.balloon.x, z: city.balloon.z });
       for (const s of city.monorail) icons.push({ kind: 'rail', x: s.x, z: s.z });
       for (const s of city.ferryStops) icons.push({ kind: 'ferry', x: s.x, z: s.z });
@@ -41504,6 +41761,7 @@ class Game {
           break;
         case 'wantedCleared':
           if (e.reason === 'evaded') {
+            this.save.stats.evaded = (this.save.stats.evaded || 0) + 1;
             this.hud.toast('התחמקת מהמשטרה', 3);
             this.audio.jingle('cash');
           }
@@ -41812,7 +42070,7 @@ class Game {
     if (tell('circuit', 'מסלול המפרץ: חצה את קו הזינוק להקפה חופשית, או עצור עליו ולחץ G למרוץ', p.z < -655 && p.x > -400 && p.x < 200)) return;
     if (tell('farm', 'הכפר: בטרקטור אפשר לעבוד בשדה עם G. כל רכב משכיב את התבואה', p.x < -652 && Math.abs(p.z) < 590)) return;
     if (tell('gun', 'ימני לכוון · שמאלי לירות · R טעינה · Tab החלפת נשק', !v && !WEAPONS[p.weapon].melee)) return;
-    tell('stars', 'המשטרה מחפשת אותך. התרחק מהעין שלהם עד שהכוכבים ייעלמו', world.wanted.level > 0);
+    tell('stars', 'המשטרה מחפשת אותך. חמוק מהעיניים שלהם ומצא איפה להתחבא, ואפשר גם לדבר איתם: Y', world.wanted.level > 0);
   }
 
   afterSteps(dt) {
@@ -41945,7 +42203,8 @@ class Game {
     const ammo = p.ammo[p.weapon];
     const spot = this.spotAtPlayer();
     let objective = this.indoors.objective || this.interact.ride?.hoops?.objective || this.interact.ride?.golf?.objective || this.missions.objective || this.activities.objective || this.street.objective;
-    if (!objective && w.level && !w.seen) objective = { title: 'חיפוש', text: w.known === (v ? v.id : -1) ? 'צא מהעיגול במפה והישאר מחוץ לטווח הראייה' : 'הם לא מחפשים את הרכב הזה. סע בנחת', progress: { label: 'התחמקות', value: clamp01(w.unseen / evadeTime(w.level)) } };
+    // What one can do about it, until one has done it a few times.
+    if (!objective && w.level && !w.seen && (this.save.stats.evaded || 0) < 4) objective = { title: 'אבדו אותך', text: w.hidden?.kind ? 'הישאר ככה עד שהמד ייגמר' : 'היכנס לבניין, היטמע בקהל, כרע ליד שיח, שב על ספסל או החלף רכב או בגדים' };
     this.hud.tick(dt);
     this.hud.update({
       money: this.save.money,
@@ -41953,6 +42212,7 @@ class Game {
       kits: this.save.kits,
       clock: world.env.clock(),
       wanted: w,
+      hunt: w.level ? hunted(w) : null,
       objective,
       health: p.health / p.maxHealth,
       armor: p.armor,
@@ -42464,7 +42724,7 @@ class Hud {
       'money', 'dirty', 'kits', 'stars', 'clock', 'objective', 'objTitle', 'objText', 'objBar', 'objBarLabel', 'district', 'healthArc',
       'armorArc', 'weaponName', 'weaponArt', 'ammoClip', 'ammoReserve', 'speedo', 'speed', 'speedArc', 'gearLabel',
       'vehicleName', 'vehicleBar', 'radioName', 'radioFreq', 'radioStation', 'subtitle', 'prompt', 'promptKey',
-      'promptText', 'toast', 'banner', 'bannerTitle', 'bannerText', 'fps', 'arrest', 'arrestBar',
+      'promptText', 'toast', 'banner', 'bannerTitle', 'bannerText', 'fps', 'arrest', 'arrestBar', 'hunt', 'huntText', 'huntBar',
       'style', 'styleTimes', 'stylePoints', 'styleLabel', 'styleLeft',
     ]) this.el[id] = document.getElementById(id);
     this.stars = Array.from({ length: 5 }, starIcon);
@@ -42610,6 +42870,12 @@ class Hud {
     this.el.stars.dataset.seen = s.wanted.seen ? '1' : '0';
     this.show('arrest', s.wanted.busted > 0.04);
     this.width('arrestBar', s.wanted.busted);
+    this.show('hunt', Boolean(s.hunt));
+    if (s.hunt) {
+      this.set('huntText', s.hunt.text);
+      this.width('huntBar', s.hunt.share);
+      if (this.el.hunt.dataset.mood !== s.hunt.mood) this.el.hunt.dataset.mood = s.hunt.mood;
+    }
 
     this.show('objective', Boolean(s.objective));
     if (s.objective) {
