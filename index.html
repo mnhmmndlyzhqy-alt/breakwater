@@ -25936,6 +25936,11 @@ class Memory {
     this.sway = (a.look?.female ? 1.5 : 0.75) + h(3) * 0.35;
     this.wide = h(4) * 0.02;
     this.seed = h(5) * 100;
+    this.rise = [0, 0]; // how far the ground under each foot lies above or below the figure's own
+    this.slope = [0, 0];
+    this.sink = 0;
+    this.puff = 0; // out of breath, from 0 to 1
+    this.still = 0; // seconds without a step
   }
 }
 
@@ -25987,8 +25992,11 @@ class Poser {
     m.turn = damp(m.turn, clamp(rate, -7, 7), 8, dt);
     const accel = (m.speed - m.lastSpeed) / dt;
     m.lastSpeed = m.speed;
-    m.lean = damp(m.lean, clamp(accel * 0.018, -0.16, 0.2), 7, dt);
-    m.bank = damp(m.bank, clamp(m.speed * m.turn * 0.011, -0.24, 0.24), 7, dt);
+    // Weight goes forward to get going, and back, harder, to stop.
+    m.lean = damp(m.lean, clamp(accel * (accel < 0 ? 0.03 : 0.024), -0.27, 0.25), accel < 0 ? 9 : 7, dt);
+    m.bank = damp(m.bank, clamp(m.speed * m.turn * 0.013, -0.3, 0.3), 7, dt);
+    m.puff = clamp01(m.puff + (m.speed > 5 ? dt / 9 : m.speed > 3 ? dt / 40 : -dt / 11));
+    m.still = m.speed < 0.15 && a.onGround ? m.still + dt : 0;
     // Kerbs and steps are taken with the legs, not with a jerk of the whole body.
     m.y = a.onGround && Math.abs(a.y - m.y) < 0.6 ? damp(m.y, a.y, 13, dt) : a.y;
     if (!a.onGround) m.fall = Math.max(m.fall, -a.vy);
@@ -26043,7 +26051,10 @@ class Poser {
     const p = this.pose;
     const slow = Math.sin(time * 0.21 + m.seed) * 1.8;
     const weight = clamp(slow, -1, 1);
-    const breath = Math.sin(time * 1.6 + m.seed);
+    // Deep and quick after a run, and slowly quiet again.
+    m.air = (m.air || 0) + Math.min(0.1, Math.max(0, time - (m.airAt ?? time))) * (1.6 + m.puff * 3.4);
+    m.airAt = time;
+    const breath = Math.sin(m.air + m.seed) * (1 + m.puff * 3.2);
     p[PELVIS] = weight * 0.034;
     p[PELVIS + 1] = -0.012 - Math.abs(weight) * 0.012;
     p[PELVIS + 2] = -0.008;
@@ -26054,6 +26065,7 @@ class Poser {
     p[SPINE + 1] = 0;
     p[SPINE + 2] = -weight * 0.05;
     p[CHEST] = 0.03 + breath * 0.012 + m.stoop;
+    p[SPINE] += m.puff * 0.13;
     p[CHEST + 1] = weight * 0.05;
     p[CHEST + 2] = -weight * 0.03;
     p[HEAD] = -0.02 - m.stoop * 1.4;
@@ -26061,15 +26073,78 @@ class Poser {
     p[HEAD + 2] = weight * 0.03;
     for (let i = 0; i < 2; i++) {
       const s = SIDE[i], free = clamp01(-weight * s);
-      this.arm(i, 0.02 + breath * 0.008 + free * 0.05, 0.095 + breath * 0.004 + Math.max(0, weight * s) * 0.05, 0.2 + free * 0.08, 0.5);
+      this.arm(i, 0.02 + breath * 0.008 + free * 0.05 + m.puff * 0.1, 0.066 + breath * 0.006 + Math.max(0, weight * s) * 0.05, 0.2 + free * 0.08, 0.5);
       this.foot(i, s * (0.112 + m.wide + free * 0.03), ANKLE, 0.012 + free * 0.075, 0, s * (0.12 + free * 0.2), free * 0.12);
     }
+    if (a.kind === 'player') this.fidget(a, m);
     // Turning on the spot is done in small steps.
     const shuffle = clamp01((Math.abs(m.turn) - 0.5) / 2);
     if (shuffle > 0) {
       const beat = time * 2.4;
       for (let i = 0; i < 2; i++) p[FEET + i * 6 + 1] += Math.max(0, Math.sin((beat + i * 0.5) * Math.PI * 2)) * 0.07 * shuffle;
     }
+  }
+
+  /** Nobody stands like a post for long: a hand to the neck, a look at the watch, the shoulders rolled, a look round. */
+  fidget(a, m) {
+    if (m.still < 5 || a.aiming || this.item || this.holding || a.weapon !== 'fist') return;
+    const since = m.still - 5, turn = Math.floor(since / 9.5), u = (since % 9.5) / 3.4;
+    if (u >= 1) return;
+    const p = this.pose, k = smoothstep(0, 0.22, u) * (1 - smoothstep(0.74, 1, u)), kept = p.slice(ARMS, ARMS + 12), mix = (i) => {
+      for (let j = i * 6; j < i * 6 + 6; j++) p[ARMS + j] = lerp(kept[j], p[ARMS + j], k);
+    };
+    const which = (turn + Math.floor(m.seed)) % 4;
+    if (which === 0) {
+      // The back of the neck.
+      this.hand(1, -0.02, 0.19 + Math.sin(u * 26) * 0.012, -0.05, -1, 0.5, 0.35);
+      mix(1);
+      p[HEAD] += 0.16 * k;
+      p[HEAD + 1] += 0.2 * k;
+    } else if (which === 1) {
+      // What time is it?
+      this.hand(0, -0.12, -0.05, 0.27, 0.7, -0.8, -0.2);
+      mix(0);
+      p[HEAD] += 0.34 * k;
+      p[HEAD + 1] += 0.12 * k - p[HEAD + 1] * k;
+    } else if (which === 2) {
+      for (let i = 0; i < 2; i++) {
+        this.arm(i, -0.12, 0.12 + Math.sin(u * 9) * 0.04, 0.4, 0.3);
+        mix(i);
+      }
+      p[CHEST] -= 0.12 * k * Math.sin(u * 9);
+      p[HEAD + 2] += Math.sin(u * 12) * 0.16 * k;
+    } else {
+      p[HEAD + 1] += Math.sin(u * 6.2832) * 0.75 * k;
+      p[CHEST + 1] += Math.sin(u * 6.2832 - 0.3) * 0.16 * k;
+    }
+  }
+
+  /**
+   * Each foot on the ground that is really under it: on a slope, on a step, half on a kerb. `height(x, z)` is that
+   * of the ground. The hips come down as far as the lower foot needs.
+   */
+  plant(a, m, dt, height) {
+    const p = this.pose, s = Math.sin(a.yaw), c = Math.cos(a.yaw);
+    let low = 0;
+    for (let i = 0; i < 2; i++) {
+      const o = FEET + i * 6, x = p[o], z = p[o + 2], wx = a.x + x * c + z * s, wz = a.z - x * s + z * c, here = height(wx, wz), off = here - m.y;
+      // More than a step is no place to put a foot: there it stays level with the other.
+      const want = Math.abs(off) > 0.46 ? 0 : off, tilt = Math.abs(off) > 0.46 ? 0 : clamp(Math.atan2(height(wx + s * 0.13, wz + c * 0.13) - height(wx - s * 0.1, wz - c * 0.1), 0.23), -0.5, 0.5);
+      m.rise[i] = damp(m.rise[i], want, 18, dt);
+      m.slope[i] = damp(m.slope[i], tilt, 14, dt);
+      low = Math.min(low, m.rise[i]);
+    }
+    m.sink = damp(m.sink, Math.max(-0.2, low), 12, dt);
+    const swing = m.speed > 0.3 ? 1 : 0;
+    for (let i = 0; i < 2; i++) {
+      const o = FEET + i * 6, lifted = clamp01((p[o + 1] - ANKLE - 0.04) * 8) * swing;
+      p[o + 1] += m.rise[i];
+      p[o + 3] -= m.slope[i] * (1 - lifted);
+    }
+    p[PELVIS + 1] += m.sink;
+    // One leans into a climb, and back going down.
+    const climb = (m.slope[0] + m.slope[1]) / 2 * clamp01(m.speed / 2);
+    p[SPINE] += clamp(climb * 0.35, -0.12, 0.2);
   }
 
   /** Walking through to sprinting. `low` is one for a crouched figure. */
@@ -26644,6 +26719,7 @@ class Poser {
       for (let i = 0; i < SIZE; i++) p[i] += m.offset[i] * m.fade;
     } else m.fade = 0;
     m.pose.set(p);
+    if (this.ground && a.onGround && !sitting && !a.swimming && !a.dead && !(a.down > 0)) this.plant(a, m, dt, this.ground);
     return m;
   }
 
@@ -27200,6 +27276,7 @@ class ActorView {
 
     const item = distant ? null : this.itemOf(a, sitting);
     this.poser.item = item;
+    this.poser.ground = a.kind === 'player' || d2 < 14 * 14 ? groundHeight : null;
     const m = this.poser.animate(a, time, sitting);
     if (!mount && !a.swimming) root[13] = m.y;
     if (mount || !this.fall(a, m, time, root, scale)) this.fromPose(root);
@@ -35609,7 +35686,7 @@ function coralTown(city) {
     if (q.collider) city.colliders.remove(q.collider);
     city.props.splice(i, 1);
   }
-  (city.wild ||= []).push({ near: (x, z) => x > 960 && x < 2026 && z > -1190 && z < -288, grows: (x, z) => turf(x, z) > 0.06 && !onTrack(x, z, 2) && !city.paths.some((p) => x > p.x0 - 0.3 && x < p.x1 + 0.3 && z > p.z0 - 0.3 && z < p.z1 + 0.3) });
+  (city.wild ||= []).push({ near: (x, z) => x > 960 && x < 2026 && z > -1190 && z < -288, grows: (x, z) => turf(x, z) > 0.06 && facing(x, z)[1] > 0.988 && !onTrack(x, z, 2) && !city.paths.some((p) => x > p.x0 - 0.3 && x < p.x1 + 0.3 && z > p.z0 - 0.3 && z < p.z1 + 0.3) });
 }
 
 return { coralTown };
