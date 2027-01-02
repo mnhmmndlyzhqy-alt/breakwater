@@ -24521,6 +24521,193 @@ function stepPlane(v, dt, world) {
 
 return { createVehicle, speedOf, forwardSpeed, vehicleObb, wake, BLUNT, wound, pierce, lampsLeft, repair, damageVehicle, stepVehicle, leanBike, bounce, collideVehicles };
 })();
+const __m_sim_climb_js = (() => {
+// Over things and up on them: a hand on a low wall and across, a slide over a bonnet, a pull up
+// onto a roof within reach; and the roll that turns a hard landing into a soft one.
+
+const { topAt } = __m_world_lay_js;
+const { groundHeight } = __m_world_terrain_js;
+const { pointInObb } = __m_sim_collision_js;
+const { vehicleObb, speedOf } = __m_sim_vehicle_js;
+const { clamp, dampAngle, lerp, smoothstep, yawTo } = __m_core_math_js;
+
+const BODY = 0.34;
+const STEP = 0.55; // up to here one simply walks up
+const HIP = 1.4; // up to here one goes across with a hand on it
+const REACH = 2.35; // and up to here one can pull oneself up
+const ROLL = 0.62;
+
+const inside = (c, x, z) => (c.kind === 'circle' ? (x - c.x) ** 2 + (z - c.z) ** 2 < c.r * c.r : x > c.minX && x < c.maxX && z > c.minZ && z < c.maxZ);
+
+/** The highest thing at a point among those that begin below `under`; -Infinity where there is nothing. */
+function height(world, x, z, under) {
+  let top = -Infinity;
+  world.colliders.query(x, z, 0.02, (c) => {
+    if (c.base <= under && inside(c, x, z)) top = Math.max(top, topAt(c, x, z));
+  });
+  return top;
+}
+
+/** Room for somebody to stand at a height? */
+function free(world, x, z, y) {
+  let clear = true;
+  world.colliders.query(x, z, BODY, (c) => {
+    if (!clear || topAt(c, x, z) < y + STEP || c.base > y + 1.7) return;
+    const qx = c.kind === 'circle' ? c.x : clamp(x, c.minX, c.maxX), qz = c.kind === 'circle' ? c.z : clamp(z, c.minZ, c.maxZ);
+    if (Math.hypot(x - qx, z - qz) < BODY - 0.06 + (c.kind === 'circle' ? c.r : 0)) clear = false;
+  });
+  for (const v of world.vehicles || []) {
+    if (clear && !v.removed && Math.abs(v.x - x) < 9 && Math.abs(v.z - z) < 9 && Math.abs(v.y - y) < 2 && pointInObb(vehicleObb(v), x, z, 0.25)) clear = false;
+  }
+  return clear;
+}
+
+/** What one would stand on there, coming from a height. */
+function floorAt(world, x, z, from) {
+  let floor = groundHeight(x, z);
+  world.colliders.query(x, z, 0.02, (c) => {
+    if (c.tag === 'pole' || !inside(c, x, z)) return;
+    const top = topAt(c, x, z);
+    if (top <= from && top > floor) floor = top;
+  });
+  return floor;
+}
+
+/** A standing car in the way, low enough to slide over. */
+function bonnet(world, a, dx, dz) {
+  for (const v of world.vehicles || []) {
+    if (v.removed || v.def.kind !== 'car' || v.def.height > 1.75 || Math.abs(v.x - a.x) > 5 || Math.abs(v.z - a.z) > 5 || Math.abs(v.y - a.y) > 0.8 || speedOf(v) > 2) continue;
+    const box = vehicleObb(v);
+    let near = 0, far = 0, along = 0;
+    for (let d = 0.3; d < 4.2; d += 0.1) {
+      const x = a.x + dx * d, z = a.z + dz * d;
+      if (pointInObb(box, x, z)) {
+        near ||= d;
+        far = d;
+        along += Math.abs((x - v.x) * Math.sin(v.yaw) + (z - v.z) * Math.cos(v.yaw)) * 0.1;
+      } else if (near) break;
+    }
+    // Across it, not along the whole of it.
+    if (!near || near > 1.35 || far - near > 2.9 || far - near < 0.4) continue;
+    const middle = along / (far - near + 0.1) < v.def.length * 0.27;
+    return { near, far, top: v.y + v.def.height * (middle ? 1 : 0.68) };
+  }
+  return null;
+}
+
+/**
+ * What somebody could climb or vault in a direction, or null. `grab` is for somebody in the air, whose hands
+ * are already up there.
+ */
+function findClimb(world, a, dx, dz, grab = false) {
+  if (world.room) return null;
+  const least = grab ? 0.3 : STEP, most = grab ? 1.8 : REACH;
+  const wall = world.colliders.raycast(a.x, a.y + least + 0.06, a.z, dx, 0, dz, 1.3);
+  let near = 0, far = 0, top = 0, car = null;
+  if (wall) {
+    const facing = -(wall.nx * dx + wall.nz * dz);
+    if (facing < 0.45) return null; // alongside it
+    // Square on, more or less, whatever the angle of the approach.
+    const sx = dx - wall.nx * 1.5, sz = dz - wall.nz * 1.5, l = Math.hypot(sx, sz);
+    near = wall.t * facing + 0.02;
+    dx = sx / l;
+    dz = sz / l;
+    near /= Math.max(0.5, -(wall.nx * dx + wall.nz * dz));
+    for (let d = near; d <= near + 0.3; d += 0.06) top = Math.max(top, height(world, a.x + dx * d, a.z + dz * d, a.y + 1.9));
+    far = near;
+    for (let d = near; d <= near + 1.6; d += 0.08) {
+      if (height(world, a.x + dx * d, a.z + dz * d, a.y + 1.9) <= a.y + least) break;
+      far = d;
+    }
+  }
+  if (!wall && !grab) {
+    car = bonnet(world, a, dx, dz);
+    if (!car) return null;
+    ({ near, far, top } = car);
+  } else if (!wall) return null;
+  const rise = top - a.y;
+  if (!(rise > least) || rise > most) return null;
+  const thick = far - near;
+  if (car || thick < (rise > HIP ? 0.5 : 1.35)) {
+    const reach = far + 0.55, x = a.x + dx * reach, z = a.z + dz * reach, y = floorAt(world, x, z, top);
+    // Nothing above it to knock one's head on, and somewhere to come down.
+    let open = true;
+    for (let d = near; d <= far; d += 0.1) {
+      const h = height(world, a.x + dx * d, a.z + dz * d, top + 1.05);
+      if (h > top + 0.18) open = false;
+    }
+    if (open && free(world, x, z, Math.max(y, top - 1.2))) {
+      const high = rise > HIP;
+      return { kind: car ? 'slide' : high ? 'over' : 'vault', dx, dz, near, reach, top, y: Math.max(y, top - 1.1), time: high ? 0.95 : clamp(reach / Math.max(3.8, a.speed) + 0.1, 0.44, 0.78) };
+    }
+    if (car) return null;
+  }
+  const reach = near + 0.5, x = a.x + dx * reach, z = a.z + dz * reach, y = floorAt(world, x, z, top + 0.05);
+  if (Math.abs(y - top) > 0.35 || !free(world, x, z, y)) return null;
+  return { kind: 'mantle', dx, dz, near, reach, top: y, y, time: 0.38 + Math.max(0.3, rise) * 0.24 };
+}
+
+function startClimb(world, a, dx, dz, grab = false) {
+  const way = findClimb(world, a, dx, dz, grab);
+  if (!way) return false;
+  a.climb = { ...way, t: 0, x0: a.x, y0: a.y, z0: a.z, x: a.x, z: a.z, pace: Math.max(a.speed, 2.4) };
+  a.onGround = false;
+  a.aiming = false;
+  a.roll = a.crouch = 0;
+  a.vy = 0;
+  world.emit('climb', { actor: a, kind: way.kind });
+  return true;
+}
+
+/** Carries a climb on. Returns false once it is over, or when something has put an end to it. */
+function stepClimb(a, dt) {
+  const c = a.climb;
+  if (Math.hypot(a.x - c.x, a.z - c.z) > 0.6 || a.swimming) {
+    a.climb = null;
+    return false;
+  }
+  c.t += dt;
+  const u = Math.min(1, c.t / c.time);
+  let along;
+  if (c.kind === 'mantle') {
+    // Close up to the wall, up along it, and only then onto it.
+    const hug = Math.max(0, c.near - BODY);
+    along = lerp(hug * smoothstep(0, 0.22, u), c.reach, smoothstep(0.52, 1, u));
+    a.y = lerp(c.y0, c.y, smoothstep(0.06, 0.68, u));
+  } else {
+    const k = c.kind === 'over' ? smoothstep(0, 1, u) : u, low = c.top - (c.kind === 'over' ? 0.3 : c.kind === 'slide' ? 0.42 : 0.62), mid = (c.y0 + c.y) / 2;
+    along = c.reach * k;
+    a.y = lerp(c.y0, c.y, k) + Math.max(0, low - mid) * Math.sin(Math.PI * k) ** (c.kind === 'over' ? 0.6 : 0.85);
+  }
+  a.x = c.x = c.x0 + c.dx * along;
+  a.z = c.z = c.z0 + c.dz * along;
+  c.along = along;
+  a.yaw = dampAngle(a.yaw, yawTo(c.dx, c.dz), 18, dt);
+  const pace = c.kind === 'mantle' ? 1.2 : Math.min(c.pace, 5.5);
+  a.vx = c.dx * pace;
+  a.vz = c.dz * pace;
+  a.vy = 0;
+  a.speed = pace;
+  a.onGround = false;
+  if (u >= 1) a.climb = null;
+  return true;
+}
+
+/** Head over heels in the direction one is going, or the way asked for. */
+function startRoll(world, a, dx, dz) {
+  if (a.roll > 0 || a.climb || a.dead || a.down > 0) return false;
+  const l = Math.hypot(dx, dz);
+  if (l < 0.1) return false;
+  a.roll = ROLL;
+  a.rollX = dx / l;
+  a.rollZ = dz / l;
+  a.aiming = false;
+  world.emit('roll', { actor: a });
+  return true;
+}
+
+return { ROLL, findClimb, startClimb, stepClimb, startRoll };
+})();
 const __m_sim_actor_js = (() => {
 // People on foot: movement, swimming, falling, getting hit by cars, and damage.
 
@@ -24529,6 +24716,7 @@ const { groundHeight, isWater, waterLevelAt, baseHeight } = __m_world_terrain_js
 const { topAt } = __m_world_lay_js;
 const { pushCircle, pointInObb } = __m_sim_collision_js;
 const { vehicleObb, speedOf } = __m_sim_vehicle_js;
+const { stepClimb, startRoll } = __m_sim_climb_js;
 const { clamp, damp, dampAngle, smoothstep, yawTo } = __m_core_math_js;
 
 const RADIUS = 0.34;
@@ -24573,6 +24761,10 @@ function createActor(kind, x, z, opts = {}) {
     aimPitch: 0,
     punch: 0,
     punchSide: 1,
+    combo: 0, // which blow of a series comes next
+    guard: 0, // seconds with the hands up
+    roll: 0, // seconds left of a roll
+    climb: null, // on the way over or onto something, see sim/climb.js
     hurt: 0,
     firing: 0,
     dead: false,
@@ -24590,6 +24782,8 @@ function createActor(kind, x, z, opts = {}) {
 function damageActor(a, amount, world, source = null, info = {}) {
   if (a.dead || a.removed || amount <= 0) return 0;
   if (a.invulnerable) return 0;
+  if (a.roll > 0 && info.cause !== 'fall') amount *= 0.35;
+  if (info.guarded) amount *= 0.15;
   // The police would rather have the player alive.
   let remaining = a.kind === 'player' && (source?.ai?.type === 'cop' || source?.role === 'police') ? amount * 0.6 : amount;
   if (a.armor > 0) {
@@ -24621,7 +24815,8 @@ function knockDown(a, seconds) {
   if (a.dead || a.vehicle || a.swimming || a.invulnerable) return;
   a.down = Math.max(a.down, seconds);
   a.aiming = false;
-  a.punch = 0;
+  a.punch = a.roll = a.guard = 0;
+  a.climb = null;
 }
 
 /** Where a diver is a moment later: between the surface and the bottom. See sim/diving.js. */
@@ -24644,7 +24839,8 @@ function stepActor(a, dt, world) {
     a.y = v.y;
     a.z = v.z;
     a.yaw = v.yaw;
-    a.speed = 0;
+    a.speed = a.roll = a.guard = 0;
+    a.climb = null;
     return;
   }
   if (a.dead) a.deadTime += dt;
@@ -24662,9 +24858,19 @@ function stepActor(a, dt, world) {
   if (a.swimming) a.down = 0;
   else if (a.down > 0 && a.onGround) a.down = Math.max(0, a.down - dt);
   const limp = a.dead || a.down > 0;
-  if (limp) a.aiming = false;
-  const wishX = limp ? 0 : a.wishX;
-  const wishZ = limp ? 0 : a.wishZ;
+  if (limp) {
+    a.aiming = false;
+    a.climb = null;
+    a.roll = 0;
+  }
+  if (a.climb && stepClimb(a, dt)) {
+    // Hands and feet at work; nothing else moves them.
+    a.phase += (a.speed * dt) / strideLength(a.speed);
+    return;
+  }
+  a.roll = Math.max(0, a.roll - dt);
+  const wishX = limp ? 0 : a.roll > 0 ? a.rollX * 5.4 : a.wishX;
+  const wishZ = limp ? 0 : a.roll > 0 ? a.rollZ * 5.4 : a.wishZ;
   const rate = a.onGround || a.swimming ? (limp ? 4 : 12) : 1.5;
   if (a.onGround || a.swimming || wishX || wishZ) {
     const stroke = !a.swimming ? 1 : a.kind === 'player' ? 1.15 : 0.45; // the player is a champion at it
@@ -24703,7 +24909,10 @@ function stepActor(a, dt, world) {
     a.y += a.vy * dt;
     const stick = a.onGround && a.vy <= 0 && a.y - floor < 0.35;
     if (a.y <= floor || stick) {
-      if (a.vy < -11 && !a.dead) damageActor(a, (-a.vy - 11) * 9, world, null, { cause: 'fall' });
+      // Whoever comes down running rolls it off; from really high up that only helps so much.
+      const soft = a.kind === 'player' && a.vy < -8.6 && !limp && !water && Math.hypot(wishX, wishZ) > 2 && startRoll(world, a, a.vx, a.vz);
+      if (a.vy < -11 && !a.dead) damageActor(a, (-a.vy - 11) * (soft ? 5 : 9), world, null, { cause: 'fall' });
+      else if (a.vy < -7 && a.kind === 'player') world.emit('land', { actor: a, speed: -a.vy });
       if (water && a.vy < -5) world.emit('splash', { x: a.x, y: level, z: a.z });
       a.y = floor;
       a.vy = 0;
@@ -24717,7 +24926,7 @@ function stepActor(a, dt, world) {
   a.speed = Math.hypot(a.vx, a.vz);
   a.phase += (a.speed * dt) / strideLength(a.speed);
   if (!limp) {
-    if (a.faceYaw !== null) a.yaw = dampAngle(a.yaw, a.faceYaw, 18, dt);
+    if (a.faceYaw !== null && !(a.roll > 0)) a.yaw = dampAngle(a.yaw, a.faceYaw, 18, dt);
     else if (a.speed > 0.4 && (wishX || wishZ)) a.yaw = dampAngle(a.yaw, yawTo(a.vx, a.vz), 10, dt);
   }
 }
@@ -25793,6 +26002,7 @@ const __m_gfx_actorPose_js = (() => {
 
 const { BIND, BONE, BONE_COUNT, parentOf } = __m_gfx_models_skeleton_js;
 const { strideLength } = __m_sim_actor_js;
+const { ROLL } = __m_sim_climb_js;
 const { mat4, clamp, clamp01, damp, lerp, smoothstep, wrapAngle } = __m_core_math_js;
 
 // Places in the pose array.
@@ -25954,6 +26164,9 @@ function golfSwing(a, time, seed) {
   return t < 8.2 ? -2.2 : -2.2 * (1 - (t - 8.2) / 0.8);
 }
 
+/** How high the hips are through a roll: [how far round, metres]. */
+const ROLLING = [[0, 0.68], [0.25, 0.5], [0.48, 0.52], [0.68, 0.2], [0.86, 0.24], [1, 0.64]];
+
 class Poser {
   constructor() {
     this.memories = new WeakMap();
@@ -25963,6 +26176,10 @@ class Poser {
     /** The weapon's place when it is held in both hands, or null. */
     this.gun = mat4.create();
     this.holding = false;
+    /** Where the hands lean on something while climbing: [x, y, z, how much] for each, or null. */
+    this.edge = null;
+    /** How far round a roll has taken the body. */
+    this.tumble = 0;
     this.local = mat4.create();
     /** Someone everybody nearby may glance at: {x, z}. */
     this.interest = null;
@@ -26124,10 +26341,16 @@ class Poser {
    * of the ground. The hips come down as far as the lower foot needs.
    */
   plant(a, m, dt, height) {
+    // On a roof or a wall the ground is somewhere else.
+    if (Math.abs(height(a.x, a.z) - a.y) > 0.1) {
+      m.rise[0] = m.rise[1] = m.slope[0] = m.slope[1] = m.sink = 0;
+      return;
+    }
     const p = this.pose, s = Math.sin(a.yaw), c = Math.cos(a.yaw);
     let low = 0;
     for (let i = 0; i < 2; i++) {
-      const o = FEET + i * 6, x = p[o], z = p[o + 2], wx = a.x + x * c + z * s, wz = a.z - x * s + z * c, here = height(wx, wz), off = here - m.y;
+      const o = FEET + i * 6, x = p[o], z = p[o + 2];
+      const wx = a.x + x * c + z * s, wz = a.z - x * s + z * c, here = height(wx, wz), off = here - m.y;
       // More than a step is no place to put a foot: there it stays level with the other.
       const want = Math.abs(off) > 0.46 ? 0 : off, tilt = Math.abs(off) > 0.46 ? 0 : clamp(Math.atan2(height(wx + s * 0.13, wz + c * 0.13) - height(wx - s * 0.1, wz - c * 0.1), 0.23), -0.5, 0.5);
       m.rise[i] = damp(m.rise[i], want, 18, dt);
@@ -26232,6 +26455,79 @@ class Poser {
     this.foot(1, -0.1, 0.28 - drop * 0.12, -0.26 + drop * 0.2, 0.7 - drop * 0.4, -0.05, 0.05);
     this.arm(0, -0.35 + rise * 0.9, 0.75 + drop * 0.35, 0.65, 0.2);
     this.arm(1, 0.55 + rise * 0.4, 0.7 + drop * 0.4, 0.75, 0.2);
+  }
+
+  /** Over something, or up onto it. */
+  climb(a) {
+    const p = this.pose, c = a.climb, u = clamp01(c.t / c.time), arc = Math.sin(Math.PI * u), up = c.top - a.y, edge = c.near - (c.along || 0);
+    p.fill(0);
+    if (c.kind === 'mantle' || c.kind === 'over') {
+      const over = smoothstep(0.42, 0.72, u), rest = smoothstep(c.kind === 'over' ? 0.7 : 0.8, 1, u), hang = 1 - over, low = over * (1 - rest), step = Math.sin(u * 15);
+      p[PELVIS + 1] = -0.06 * hang - 0.4 * low;
+      p[PELVIS + 2] = -0.1 * hang;
+      p[PELVIS + 3] = 0.1 * hang + 0.62 * low;
+      p[PELVIS + 4] = step * 0.1 * hang;
+      p[SPINE] = 0.08 + 0.32 * low;
+      p[CHEST] = 0.05 + 0.2 * low;
+      p[HEAD] = -0.42 * hang - 0.55 * low;
+      const on = c.kind === 'over' ? 0.05 : ANKLE;
+      this.foot(0, 0.12, lerp(0.34 + 0.14 * step, on + 0.1 * low, over), lerp(0.2, (edge + 0.24) * (1 - rest), over), 0.35 * hang, 0.1, 0.25 * low);
+      this.foot(1, -0.12, lerp(0.2 - 0.14 * step, lerp(-0.12, ANKLE, smoothstep(0.72, 0.96, u)), over), lerp(0.18, -0.3 * (1 - rest), over), 0.35 * hang + 0.7 * low, -0.1, 0.05);
+      for (let i = 0; i < 2; i++) this.arm(i, 0.1, 0.2, 0.5, 0.3);
+      const hold = smoothstep(0, 0.16, u) * (1 - smoothstep(0.7, 0.92, u));
+      this.edge = [[0.2, up + 0.03, edge + 0.05, hold], [-0.2, up + 0.03, edge + 0.05, hold]];
+    } else if (c.kind === 'slide') {
+      // On the seat of the trousers over the bonnet, one hand behind.
+      p[PELVIS + 1] = -0.46 * arc;
+      p[PELVIS + 3] = -0.5 * arc;
+      p[PELVIS + 4] = 0.55 * arc;
+      p[SPINE] = 0.28 * arc;
+      p[CHEST] = 0.1 * arc;
+      p[HEAD] = 0.12 * arc;
+      p[HEAD + 1] = -0.5 * arc;
+      this.foot(0, 0.14, ANKLE + 0.46 * arc, lerp(0.25, 0.1, u) + 0.5 * arc, -0.25 * arc, 0.1, 0.1);
+      this.foot(1, -0.06, ANKLE + 0.34 * arc, lerp(-0.25, 0.05, u) + 0.52 * arc, 0.1 * arc, 0, 0.1);
+      this.arm(0, 0.5 * arc, 0.35 * arc + 0.1, 0.6, 0.3);
+      this.arm(1, -0.3, 0.2, 0.3, 0.2);
+      this.edge = [null, [-0.34, up + 0.03, -0.2, smoothstep(0.1, 0.35, u) * (1 - smoothstep(0.65, 0.9, u))]];
+    } else {
+      // One hand on it and the legs past at the side.
+      p[PELVIS + 1] = -0.2 * arc;
+      p[PELVIS + 3] = 0.5 * arc;
+      p[PELVIS + 4] = -0.3 * arc;
+      p[PELVIS + 5] = 0.42 * arc;
+      p[SPINE] = 0.24 * arc;
+      p[SPINE + 2] = 0.1 * arc;
+      p[CHEST] = 0.14 * arc;
+      p[HEAD] = -0.62 * arc;
+      p[HEAD + 1] = 0.2 * arc;
+      this.foot(1, -0.1 - 0.34 * arc, ANKLE + 0.72 * arc, lerp(-0.1, 0.3, u) + 0.16 * arc, 0.3 * arc, -0.2, 0.3 * arc);
+      this.foot(0, 0.1 - 0.34 * arc, ANKLE + 0.62 * arc, lerp(-0.34, -0.02, u), 0.7 * arc, -0.1, 0.1);
+      this.arm(0, 0.5, 0.2, 0.3, 0.2);
+      this.arm(1, -0.5 * arc, 0.7 * arc + 0.1, 0.7, 0.2);
+      this.edge = [[0.24, up + 0.03, edge + 0.2, smoothstep(0.02, 0.2, u) * (1 - smoothstep(0.55, 0.8, u))], null];
+    }
+  }
+
+  /** Head over heels: over the shoulders, along the back, and up again over the feet. */
+  tuck(a) {
+    const p = this.pose, u = 1 - clamp01(a.roll / ROLL), ball = Math.sin(Math.PI * clamp01(u)) ** 0.6, turn = smoothstep(0, 1, u * 0.94 + 0.03) * Math.PI * 2, c = Math.cos(turn), q = Math.sin(turn);
+    p.fill(0);
+    const k = turn / (Math.PI * 2);
+    let n = 1;
+    while (n < ROLLING.length - 1 && ROLLING[n][0] < k) n++;
+    const [k0, h0] = ROLLING[n - 1], [k1, h1] = ROLLING[n];
+    p[PELVIS + 1] = lerp(h0, h1, smoothstep(k0, k1, k)) - 0.97;
+    p[SPINE] = 0.25 + 0.4 * ball;
+    p[CHEST] = 0.15 + 0.4 * ball;
+    p[HEAD] = 0.1 + 0.55 * ball;
+    const high = 0.97 + p[PELVIS + 1], feet = smoothstep(0.74, 0.92, k);
+    for (let i = 0; i < 2; i++) {
+      const s = SIDE[i], down = lerp(-0.58, -0.36, ball), ahead = lerp(0.08, 0.26, ball) + (i ? 0.05 : -0.05);
+      this.foot(i, s * 0.12, lerp(Math.max(ANKLE, high + down * c - ahead * q), ANKLE, feet), lerp(down * q + ahead * c, 0.36 - 0.34 * smoothstep(0.86, 1, k), feet), (turn > Math.PI ? turn - Math.PI * 2 : turn) * (1 - feet), 0, 0.12);
+      this.hand(i, s * 0.16, -0.16, 0.26, s, -0.4, -0.2);
+    }
+    this.tumble = turn;
   }
 
   /** Sitting in, on or at something. */
@@ -26581,8 +26877,37 @@ class Poser {
     } else if (a.weapon === 'bat' && !(a.punch > 0) && !seated) {
       this.arm(1, 0.15, 0.08, 0.75, 0.1);
     }
-    if (a.punch > 0) {
-      const t = 1 - a.punch / 0.3;
+    // Hands up: behind them when he guards himself, and half way while a fight is on.
+    const ready = a.weapon === 'fist' && !seated ? (a.guard > 0 ? 1 : a.struck !== undefined && !a.dead ? clamp01((2.6 - (time - a.struck)) * 3) * 0.8 : 0) : 0;
+    if (ready > 0 && m.speed < 5) {
+      const kept = p.slice(ARMS, ARMS + 12), up = a.guard > 0 ? 0.07 : 0;
+      this.hand(0, 0.1, 0.13 + up, 0.27 - up, 0.9, -0.8, 0);
+      this.hand(1, -0.1, 0.11 + up, 0.22 - up * 0.6, -0.9, -0.8, 0);
+      for (let i = 0; i < 12; i++) p[ARMS + i] = lerp(kept[i], p[ARMS + i], ready);
+      p[SPINE] += 0.1 * ready;
+      p[CHEST + 1] += -0.3 * ready;
+      p[HEAD + 1] += 0.3 * ready;
+      p[HEAD] += (a.guard > 0 ? 0.14 : 0.04) * ready;
+      if (m.speed < 0.3) {
+        // One foot before the other, on the balls of the feet.
+        p[PELVIS + 1] -= (0.05 + Math.sin(time * 5) * 0.008) * ready;
+        p[FEET + 2] += 0.16 * ready;
+        p[FEET + 8] -= 0.16 * ready;
+        p[FEET + 9] += 0.3 * ready;
+        p[FEET + 7] += 0.03 * ready;
+      }
+    }
+    if (a.punch > 0 && a.blow === 'kick' && a.weapon === 'fist') {
+      const t = 1 - a.punch / (a.punchTime || 0.46), draw = smoothstep(0, 0.22, t) * (1 - smoothstep(0.24, 0.42, t)), out = smoothstep(0.2, 0.42, t) * (1 - smoothstep(0.55, 1, t));
+      p[PELVIS + 3] -= 0.34 * out;
+      p[PELVIS + 2] += 0.12 * out;
+      p[PELVIS + 4] += 0.3 * out;
+      p[SPINE] += 0.12 * out;
+      p[HEAD] += 0.16 * out;
+      this.foot(1, -0.06, lerp(ANKLE, 0.5, draw) + 0.72 * out, 0.3 * draw + 0.8 * out - 0.1 * (1 - out), 0.3 * draw - 0.95 * out, 0, 0.05);
+      this.foot(0, 0.08, ANKLE, -0.04, 0, 0.35, 0.1);
+    } else if (a.punch > 0) {
+      const t = 1 - a.punch / (a.punchTime || 0.3);
       const out = t < 0.35 ? smoothstep(0, 0.35, t) : 1 - smoothstep(0.4, 1, t);
       const side = a.weapon === 'bat' ? 1 : a.punchSide > 0 ? 0 : 1, s = SIDE[side];
       if (a.weapon === 'bat') {
@@ -26658,10 +26983,15 @@ class Poser {
     const m = this.remember(a, time);
     const dt = this.observe(a, m, time);
     const p = this.pose;
-    const airborne = !a.onGround && !a.swimming && !sitting;
+    const climbing = Boolean(a.climb) && !sitting && !a.dead, rolling = a.roll > 0 && !climbing && !sitting && !a.dead;
+    const airborne = !a.onGround && !a.swimming && !sitting && !climbing && !rolling;
+    this.edge = null;
+    this.tumble = 0;
     const low = a.crouch > 0.5 ? 1 : 0;
     const moving = m.speed > 0.3 || (low && a.speed > 0.1);
     if (sitting) this.sit(sitting, a, m, time);
+    else if (climbing) this.climb(a);
+    else if (rolling) this.tuck(a);
     else if (moving || low) this.stride(a, m, low);
     else this.stand(a, m, time);
     if (low && !sitting && m.speed <= 0.3) {
@@ -26684,7 +27014,7 @@ class Poser {
     }
     p[PELVIS + 1] -= m.land * 0.24;
     p[SPINE] += m.land * 0.3;
-    if (!sitting && !a.swimming) {
+    if (!sitting && !a.swimming && !climbing && !rolling) {
       p[PELVIS + 3] += m.lean * 0.6;
       p[SPINE] += m.lean * 0.4;
       p[PELVIS + 5] -= m.bank * 0.5;
@@ -26695,22 +27025,26 @@ class Poser {
       p[SPINE] -= a.hurt * 0.5;
       p[CHEST + 1] += a.hurt * (a.id % 2 ? 0.9 : -0.9);
     }
-    this.hands(a, m, time, !!sitting);
-    if (this.item) this.carry(a, m);
+    this.holding = false;
+    if (!climbing && !rolling) {
+      this.hands(a, m, time, !!sitting);
+      if (this.item) this.carry(a, m);
+    }
     if (a.clapUntil > time && !a.dead) {
       const apart = Math.abs(Math.sin(time * (11 + (a.id % 4)) + a.id)) * 0.13;
       this.hand(0, 0.02 + apart, 0.14, 0.3, 0.55, -1, -0.2);
       this.hand(1, -0.02 - apart, 0.14, 0.3, -0.55, -1, -0.2);
     } else if (a.wave > 0 && !sitting && !a.dead) this.arm(0, 2.75, 0.32 + Math.sin(time * 11) * 0.22, 0.28, 0.1);
-    if (!a.dead) this.glance(a, m, dt);
+    if (!a.dead && !climbing && !rolling) this.glance(a, m, dt);
 
     // Fade out the difference left by a change of action.
     const talking = a.ai?.state === 'chat' ? (Math.sin(time * 0.9 + a.id * 2.4) > 0.25 ? 2 : 1) : 0;
     const key = (sitting ? 1 : 0) + (airborne ? 2 : 0) + low * 4 + (moving ? 8 : 0) + (a.aiming ? 16 : 0) + (a.swimming ? 32 : 0)
-      + (a.punch > 0 ? 64 : 0) + talking * 128 + (a.ai?.state === 'cower' ? 512 : 0) + (this.holding ? 1024 : 0) + (this.item ? 2048 : 0) + (a.wave > 0 ? 4096 : 0) + (a.clapUntil > time ? 8192 : 0);
+      + (a.punch > 0 ? 64 : 0) + talking * 128 + (a.ai?.state === 'cower' ? 512 : 0) + (this.holding ? 1024 : 0) + (this.item ? 2048 : 0) + (a.wave > 0 ? 4096 : 0) + (a.clapUntil > time ? 8192 : 0)
+      + (climbing ? 16384 : 0) + (rolling ? 32768 : 0) + (a.guard > 0 ? 65536 : 0) + (a.blow === 'kick' && a.punch > 0 ? 131072 : 0);
     if (m.key !== null && key !== m.key) {
       for (let i = 0; i < SIZE; i++) m.offset[i] = m.pose[i] - p[i];
-      m.rate = a.punch > 0 || a.aiming ? 22 : talking ? 6 : 11;
+      m.rate = a.punch > 0 || a.aiming || climbing || rolling || a.guard > 0 ? 22 : talking ? 6 : 11;
       m.fade = 1;
     }
     m.key = key;
@@ -26733,7 +27067,7 @@ class Poser {
   solve() {
     const p = this.pose, w = this.bones;
     const hip = BIND[BONE.pelvis];
-    mat4.compose(w[BONE.pelvis], hip[0] + p[0], hip[1] + p[1], hip[2] + p[2], p[4], p[3], p[5]);
+    mat4.compose(w[BONE.pelvis], hip[0] + p[0], hip[1] + p[1], hip[2] + p[2], p[4], p[3] + this.tumble, p[5]);
     this.joint(BONE.spine, p[SPINE], p[SPINE + 1], p[SPINE + 2]);
     this.joint(BONE.chest, p[CHEST], p[CHEST + 1], p[CHEST + 2]);
     this.joint(BONE.neck, p[HEAD] * 0.4, p[HEAD + 1] * 0.4, p[HEAD + 2] * 0.5);
@@ -26761,6 +27095,12 @@ class Poser {
       } else {
         target = at(chest, sx + p[o], sy + p[o + 1], sz + p[o + 2]);
         pole = turned(chest, p[o + 3], p[o + 4], p[o + 5]);
+        const on = this.edge?.[i];
+        if (on && on[3] > 0) {
+          const s = SIDE[i];
+          for (let k = 0; k < 3; k++) target[k] = lerp(target[k], on[k], on[3]);
+          pole = [lerp(pole[0], s * 0.8, on[3]), lerp(pole[1], -0.5, on[3]), lerp(pole[2], -0.7, on[3])];
+        }
       }
       const end = reach(w, ARM[i], FORE[i], shoulder, target, pole, UPPER, LOWER, -1);
       const hand = w[HAND[i]], fore = w[FORE[i]];
@@ -26773,7 +27113,8 @@ class Poser {
       const o = FEET + i * 6, joint = BIND[THIGH[i]];
       const s = at(pelvis, joint[0] - hip[0], joint[1] - hip[1], joint[2] - hip[2]);
       const yaw = p[o + 4] + p[PELVIS + 4] * 0.3 + p[o + 5] * SIDE[i];
-      const pole = [Math.sin(yaw), 0.25, Math.cos(yaw)];
+      const tc = Math.cos(this.tumble), ts = Math.sin(this.tumble), py = 0.25, pz = Math.cos(yaw);
+      const pole = [Math.sin(yaw), py * tc - pz * ts, py * ts + pz * tc];
       const end = reach(w, THIGH[i], SHIN[i], s, [p[o], p[o + 1], p[o + 2]], pole, FEMUR, SHANK, 1);
       mat4.compose(w[FOOT[i]], end[0], end[1], end[2], p[o + 4], p[o + 3], 0);
     }
@@ -29814,10 +30155,10 @@ class Effects {
     }));
   }
 
-  dust(x, y, z, count = 6, color = [0.55, 0.5, 0.44]) {
+  dust(x, y, z, count = 6, color = [0.55, 0.5, 0.44], size = 1) {
     this.burst(count, () => ({
       x, y, z, vx: (Math.random() - 0.5) * 2.4, vy: Math.random() * 1.6, vz: (Math.random() - 0.5) * 2.4,
-      life: 0.5 + Math.random() * 0.5, size: 0.12, grow: 0.7, color, alpha: 0.5, drag: 2.4,
+      life: 0.5 + Math.random() * 0.5, size: 0.12 * size, grow: 0.7 * size, color, alpha: 0.5 * Math.min(1, size + 0.2), drag: 2.4,
     }));
   }
 
@@ -29930,7 +30271,7 @@ class Effects {
         if (event.surface === 'flesh') this.blood(event.x, event.y, event.z);
         else if (event.surface === 'metal') this.sparks(event.x, event.y, event.z, 7, 5);
         else if (event.surface === 'water') this.splash(event.x, waterLevelAt(event.x, event.z), event.z, 0.5);
-        else if (event.surface === 'punch') this.dust(event.x, event.y, event.z, 3, [0.8, 0.78, 0.72]);
+        else if (event.surface === 'punch' || event.surface === 'guard') this.dust(event.x, event.y, event.z, 2, [0.8, 0.78, 0.72], 0.22);
         else if (event.surface === 'glass') break;
         else {
           this.dust(event.x, event.y, event.z, 4);
@@ -38188,6 +38529,7 @@ const BINDINGS = {
   heal: ['KeyB'],
   talk: ['KeyY'],
   view: ['KeyV'],
+  shoulder: ['KeyX'],
   phone: ['KeyT'],
   map: ['KeyM'],
   radio: ['KeyN', 'KeyQ'],
@@ -38949,7 +39291,8 @@ class GameAudio {
         this.tone(900, { gain: 0.08, duration: 0.04, type: 'square' });
         break;
       case 'hit':
-        if (e.surface === 'punch') this.sample('noise', { gain: 0.6, duration: 0.09, cutoff: 420, x: e.x, z: e.z });
+        if (e.surface === 'guard') this.sample('noise', { gain: e.caught ? 0.5 : 0.3, duration: 0.07, cutoff: e.caught ? 1500 : 620, x: e.x, z: e.z });
+        else if (e.surface === 'punch') this.sample('noise', { gain: 0.6, duration: 0.09, cutoff: 420, x: e.x, z: e.z });
         else if (e.surface === 'metal') this.tone(1300 + Math.random() * 900, { gain: 0.09, duration: 0.11, type: 'square', slide: -500, x: e.x, z: e.z });
         else if (e.surface === 'flesh') this.sample('noise', { gain: 0.45, duration: 0.07, cutoff: 700, x: e.x, z: e.z });
         else this.sample('noise', { gain: 0.3, duration: 0.08, cutoff: 1600, type: 'bandpass', x: e.x, z: e.z });
@@ -39007,6 +39350,17 @@ class GameAudio {
         break;
       case 'splash':
         this.sample('noise', { gain: 0.8, duration: 0.7, cutoff: 1100, x: e.x, z: e.z });
+        break;
+      case 'climb':
+        this.sample('noise', { gain: 0.2, duration: 0.12, cutoff: 900 });
+        this.sample('noise', { gain: 0.16, duration: 0.2, cutoff: 420, delay: 0.16 });
+        if (e.kind === 'slide') this.sample('metal', { gain: 0.14, rate: 0.6, duration: 0.25, delay: 0.12 });
+        break;
+      case 'roll':
+        this.sample('noise', { gain: 0.22, duration: 0.3, cutoff: 480 });
+        break;
+      case 'land':
+        this.sample('noise', { gain: 0.3, duration: 0.12, cutoff: 300 });
         break;
       case 'jump':
         this.sample('noise', { gain: 0.12, duration: 0.1, cutoff: 500 });
@@ -39882,12 +40236,18 @@ function applyHit(world, actor, weapon, hit, dx, dz) {
 }
 
 function melee(world, actor, w) {
-  actor.cooldown = w.rate;
-  actor.punch = 0.3;
+  // One, two, and then the foot: a series that is kept up ends in something that hurts.
+  const time = world.time || 0, fists = actor.weapon === 'fist';
+  actor.combo = actor.struck !== undefined && time - actor.struck < w.rate + 0.5 ? (actor.combo + 1) % 3 : 0;
+  actor.struck = time;
+  const last = actor.combo === 2, kick = last && fists;
+  actor.blow = kick ? 'kick' : 'fist';
+  actor.cooldown = w.rate * (last ? 1.45 : 1);
+  actor.punch = actor.punchTime = kick ? 0.46 : 0.3;
   actor.punchSide = -actor.punchSide;
   const fx = Math.sin(actor.yaw), fz = Math.cos(actor.yaw);
   world.emit('swing', { actor });
-  let target = null, best = w.range + 0.4;
+  let target = null, best = w.range + (kick ? 0.65 : 0.4);
   for (const a of world.actors) {
     if (a === actor || a.dead || a.removed || a.vehicle || Math.abs(a.y - actor.y) > 1.2) continue;
     const dx = a.x - actor.x, dz = a.z - actor.z;
@@ -39898,11 +40258,32 @@ function melee(world, actor, w) {
     }
   }
   if (target) {
-    target.vx += fx * 3.2;
-    target.vz += fz * 3.2;
-    damageActor(target, w.damage, world, actor, { cause: 'melee' });
+    const met = target.guard > 0 && Math.sin(target.yaw) * fx + Math.cos(target.yaw) * fz < -0.2;
+    if (met) {
+      // Taken on the arms. Hands that came up just in time throw the other off balance.
+      const caught = target.guard < 0.35;
+      damageActor(target, w.damage, world, actor, { cause: 'melee', guarded: true });
+      target.vx += fx * 1.4;
+      target.vz += fz * 1.4;
+      actor.cooldown += caught ? 1.1 : 0.35;
+      actor.combo = 0;
+      if (caught) {
+        actor.hurt = 0.5;
+        actor.vx -= fx * 3;
+        actor.vz -= fz * 3;
+        target.combo = 1; // and leave him open to the heaviest blow
+        target.struck = time;
+        target.cooldown = 0;
+      }
+      world.emit('hit', { x: target.x, y: target.y + 1.4, z: target.z, surface: 'guard', source: actor, on: target, caught });
+      return;
+    }
+    const weight = last ? 1.9 : 1;
+    target.vx += fx * 3.2 * weight;
+    target.vz += fz * 3.2 * weight;
+    damageActor(target, w.damage * (last && actor.kind === 'player' ? 1.7 : 1), world, actor, { cause: 'melee' });
     // A heavy blow, or one too many, puts them on the floor.
-    if (target !== world.player && (w.damage > 25 || target.health < target.maxHealth * 0.4) && world.rng() < 0.5) knockDown(target, 1.6);
+    if (target !== world.player && (w.damage > 25 || last || target.health < target.maxHealth * 0.4) && world.rng() < (last ? 0.75 : 0.5)) knockDown(target, 1.6);
     world.emit('hit', { x: target.x, y: target.y + 1.45, z: target.z, surface: 'punch', source: actor, killed: target.dead });
     return;
   }
@@ -42872,10 +43253,12 @@ const __m_sim_playerControl_js = (() => {
 const { fire, startReload, stepReload, hasWeapon, WEAPONS, WEAPON_ORDER } = __m_sim_combat_js;
 const { speedOf, wake, repair } = __m_sim_vehicle_js;
 const { flies } = __m_sim_vehicleDefs_js;
+const { startClimb, startRoll } = __m_sim_climb_js;
 const { createActor, damageActor, knockDown } = __m_sim_actor_js;
 const { reportCrime, clearWanted } = __m_sim_police_js;
 const { scare, pedAi } = __m_sim_peds_js;
 const { groundHeight, isWater } = __m_world_terrain_js;
+const { clamp, wrapAngle } = __m_core_math_js;
 
 function emptyIntent() {
   return {
@@ -42930,7 +43313,8 @@ function enterVehicle(world, v) {
   p.vehicle = v;
   p.swimming = p.dive = p.under = false; // out of the water, if he came from there
   p.aiming = false;
-  p.reloading = 0;
+  p.climb = null;
+  p.reloading = p.roll = p.guard = 0;
   if (v.role === 'police') {
     reportCrime(world, 'carjack', v.x, v.z);
     v.siren = false;
@@ -43056,10 +43440,24 @@ function stepPlayer(world, intent, dt) {
   }
   if (p.down > 0) p.wishX = p.wishZ = p.crouch = 0;
   else if (p.vehicle) drive(world, intent);
-  else walk(world, intent);
+  else walk(world, intent, dt);
 }
 
-function walk(world, intent) {
+/** Who a blow is meant for: whoever stands nearest to where one is looking. */
+function foe(world, p, yaw) {
+  let best = null, least = 2.7;
+  for (const a of world.actors) {
+    if (a === p || a.dead || a.removed || a.vehicle || a.down > 0 || Math.abs(a.y - p.y) > 1.2) continue;
+    const dx = a.x - p.x, dz = a.z - p.z, d = Math.hypot(dx, dz), off = Math.abs(wrapAngle(Math.atan2(dx, dz) - yaw));
+    if (off < 1.1 && d + off * 0.7 < least) {
+      least = d + off * 0.7;
+      best = a;
+    }
+  }
+  return best;
+}
+
+function walk(world, intent, dt) {
   const p = world.player;
   const fx = Math.sin(intent.yaw), fz = Math.cos(intent.yaw);
   const rx = -fz, rz = fx;
@@ -43070,9 +43468,16 @@ function walk(world, intent) {
     mx /= len;
     mz /= len;
   }
+  if (p.climb) {
+    p.wishX = mx * 4;
+    p.wishZ = mz * 4;
+    return;
+  }
   p.crouch = intent.crouch && p.onGround ? 1 : 0;
   const armed = !WEAPONS[p.weapon].melee;
-  p.aiming = armed && (intent.aim || p.firing > 0);
+  p.aiming = armed && (intent.aim || p.firing > 0) && !(p.roll > 0);
+  // With bare hands the same button puts them up.
+  p.guard = !armed && intent.aim && p.onGround && !p.swimming && !(p.roll > 0) ? p.guard + dt : 0;
   if (!p.onGround && !p.chute && !p.swimming && p.vy < 0) {
     // Opened by hand anywhere high up, and by itself when it is nearly too late.
     const height = p.y - groundHeight(p.x, p.z);
@@ -43081,18 +43486,32 @@ function walk(world, intent) {
       world.emit('chute', { actor: p });
     }
   }
-  const speed = p.chute ? 9 : p.crouch ? 1.8 : p.aiming ? 2.4 : intent.sprint ? 6.8 : intent.walk ? 1.6 : 4.3;
+  const speed = p.chute ? 9 : p.crouch ? 1.8 : p.aiming || p.guard > 0 ? 2.4 : intent.sprint ? 6.8 : intent.walk ? 1.6 : 4.3;
   p.wishX = mx * speed;
   p.wishZ = mz * speed;
-  p.faceYaw = p.aiming || intent.fire ? intent.yaw : null;
-  if (intent.jump && p.onGround && !p.swimming && !p.crouch) {
-    p.vy = 6.2;
-    p.onGround = false;
-    world.emit('jump', { actor: p });
-  }
+  p.faceYaw = p.aiming || p.guard > 0 || (intent.fire && armed) ? intent.yaw : null;
+  if (p.roll > 0) return;
+  const going = len > 0.3, wayX = going ? mx / Math.min(1, len) : Math.sin(p.yaw), wayZ = going ? mz / Math.min(1, len) : Math.cos(p.yaw);
+  if (intent.jump && p.onGround && !p.swimming) {
+    // Out of a line of fire, over or onto what is in the way, or simply up.
+    if (going && (p.aiming || p.guard > 0) && startRoll(world, p, mx, mz)) return;
+    if (startClimb(world, p, wayX, wayZ)) return;
+    if (!p.crouch) {
+      p.vy = 6.2;
+      p.onGround = false;
+      world.emit('jump', { actor: p });
+    }
+  } else if (intent.rise && going && !p.onGround && !p.swimming && !p.chute && p.vy < 4.5 && p.vy > -9 && startClimb(world, p, wayX, wayZ, true)) return;
   const w = WEAPONS[p.weapon];
   if (!p.swimming && (w.auto ? intent.fire : intent.firePressed)) {
-    if (w.melee) p.yaw = intent.yaw;
+    if (w.melee) {
+      const at = foe(world, p, intent.yaw);
+      p.yaw = at ? Math.atan2(at.x - p.x, at.z - p.z) : intent.yaw;
+      // The last step up to him comes with the blow.
+      const gap = at && !(p.cooldown > 0) ? clamp(Math.hypot(at.x - p.x, at.z - p.z) - 1, 0, 1.4) : 0;
+      p.vx += Math.sin(p.yaw) * gap * 9;
+      p.vz += Math.cos(p.yaw) * gap * 9;
+    }
     else p.aiming = true;
     fire(world, p, intent.aimX, intent.aimY, intent.aimZ, intent.aim ? 0.55 : 1.25);
   }
@@ -53075,9 +53494,9 @@ function controlsMenu(back) {
     wide: true,
     table: [
       ['W A S D', 'הליכה או נהיגה (גם חצים)'],
-      ['עכבר', 'מבט · ימני לכוון · שמאלי לירות או להכות'],
+      ['עכבר', 'מבט · ימני לכוון, ובלי נשק לחסום · שמאלי לירות או להכות: שתי מכות ובעיטה'],
       ['Shift', 'ריצה · במסוק: ירידה · ברכב עם ניטרו: האצה'],
-      ['רווח', 'קפיצה · ברכב: בלם יד · במסוק: עלייה'],
+      ['רווח', 'קפיצה, טיפוס ומעבר מעל מכשולים · תוך כדי כיוון: גלגול · ברכב: בלם יד · במסוק: עלייה'],
       ['E / F', 'כניסה ויציאה מרכב, חנויות, התחלת משימה'],
       ['Tab (להחזיק)', 'גלגל הנשקים · אפשר גם 1–9'],
       ['R', 'טעינה'],
@@ -53085,7 +53504,8 @@ function controlsMenu(back) {
       ['T', 'טלפון: רכבים, מונית, עסקים, תכנון שוד ושוחד'],
       ['B', 'ערכת עזרה ראשונה'],
       ['Y', 'לדבר עם מי שלידך, במילים שלך. גם עם שוטר שרודף אחריך'],
-      ['V', 'החלפת מצלמה'],
+      ['V', 'החלפת מצלמה ברכב'],
+      ['X', 'מצלמה מעל הכתף השנייה'],
       ['N / Q', 'הדלקת הרדיו ברכב, ואחר כך החלפת תחנה'],
       ['H', 'צופר'],
       ['G', 'מרוץ, משמרת ברכב שירות, או קפיצת בייס מגג גבוה'],
@@ -54432,6 +54852,7 @@ class CameraRig {
     this.camera = { x: 0, y: 3, z: 0, tx: 0, ty: 2, tz: 1, fov: 0.87, near: 0.25, far: 2600 };
     this.lookBack = false;
     this.zoom = false;
+    this.hand = 1; // over the right shoulder, or over the left: -1
     this.reset(0, -0.08);
   }
 
@@ -54455,6 +54876,15 @@ class CameraRig {
     this.boom = null; // smoothed framing, rebuilt on the next update
     this.surge = 0;
     this.lastSpeed = 0;
+    this.roll = 0;
+    this.round = 0; // how long the chosen shoulder has had a wall beside it
+    this.slope = 0;
+  }
+
+  /** To the other shoulder, to look round the other side of something. */
+  swap() {
+    this.hand = -this.hand;
+    this.round = 0;
   }
 
   /** Framing wanted while driving or flying. */
@@ -54470,10 +54900,11 @@ class CameraRig {
     if (this.idle > 1.1 && speed > 1.5 && !aiming) {
       // Swing back behind, leaning toward where the car is really going when it slides.
       const sliding = speed > 5 && forward > 0 && !heli;
-      const target = sliding ? v.yaw + wrapAngle(Math.atan2(v.vx, v.vz) - v.yaw) * 0.4 : v.yaw;
+      const target = (sliding ? v.yaw + wrapAngle(Math.atan2(v.vx, v.vz) - v.yaw) * 0.4 : v.yaw) + (heli ? 0 : clamp((v.r || 0) * 0.16, -0.2, 0.2) * clamp(speed / 14, 0, 1));
       this.yaw = dampAngle(this.yaw, target, Math.min(5, 1.2 + speed * 0.13), dt);
       this.pitch = damp(this.pitch, heli ? -0.24 : far ? -0.17 : -0.11, 2, dt);
     }
+    this.roll = damp(this.roll, heli ? 0 : clamp((v.r || 0) * speed * 0.0021, -0.045, 0.045), 4, dt);
     const base = heli ? (far ? 17 : 12.5) : v.def.kind === 'bike' ? (far ? 6.6 : 4.6) : far ? 9.6 : 6.5;
     return {
       x: v.x,
@@ -54482,7 +54913,7 @@ class CameraRig {
       distance: base + Math.max(0, v.def.length - 4.4) * (v.def.length > 20 ? 0.62 : 0.95) + this.surge + Math.min(speed, 60) * 0.012,
       shoulder: 0,
       lift: heli ? 1.4 : far ? 1.2 : 0.3,
-      fov: settings.fov + Math.min(speed, 60) * 0.004,
+      fov: settings.fov + Math.min(speed, 60) * 0.0046 + clamp(accel * 0.004, -0.03, 0.05),
       stiff: 32,
     };
   }
@@ -54490,6 +54921,10 @@ class CameraRig {
   /** Framing wanted on foot. */
   follow(dt, p, settings, aiming) {
     const speed = p.speed || 0, { partner } = this;
+    this.roll = damp(this.roll, 0, 6, dt);
+    // The lie of the land ahead, so that one sees up a slope one climbs and down one that falls away.
+    const on = p.onGround && speed > 1 && !this.indoors ? 1 : 0, ahead = on ? clamp((groundHeight(p.x + (p.vx / speed) * 3, p.z + (p.vz / speed) * 3) - groundHeight(p.x, p.z)) / 3, -0.6, 0.6) : 0;
+    this.slope = damp(this.slope, ahead, 1.6, dt);
     if (partner && !p.dead) {
       // In conversation: from behind the player's shoulder, swung round far enough that the player
       // stands at the left and the one who speaks near the middle, clear of the words at the right.
@@ -54508,18 +54943,21 @@ class CameraRig {
       // backing up are left alone, or the camera would chase its own tail.
       const turn = wrapAngle(Math.atan2(p.vx, p.vz) - this.yaw);
       this.yaw = wrapAngle(this.yaw + turn * Math.max(0, Math.cos(turn)) * Math.min(1, speed / 4) * 1.4 * dt);
-      this.pitch = damp(this.pitch, -0.09, 0.9, dt);
+      this.pitch = damp(this.pitch, -0.09 + this.slope * 0.42, 0.9, dt);
     }
-    const sprinting = speed > 5.5;
+    // Running one gets a little room, and the view goes ahead of the feet.
+    const pace = aiming || p.dead || p.seat || this.indoors ? 0 : clamp((speed - 2) / 5, 0, 1), lead = aiming || this.indoors ? 0 : 0.055;
     return {
-      x: p.x,
+      x: p.x + (p.vx || 0) * lead,
       y: p.y + (p.crouch ? 1.22 : p.dive ? 1.2 : p.swimming ? 1.6 : 1.62),
-      z: p.z,
-      distance: p.dead ? 5.5 : p.seat?.far ? p.seat.far * (p.seat.ride && this.view === 1 ? 1.6 : 1) : p.chute ? 7.5 : aiming ? 1.75 : this.indoors ? 2.35 : p.crouch ? 3.2 : sprinting ? 4 : 3.55,
+      z: p.z + (p.vz || 0) * lead,
+      bob: p.onGround && !p.dead && !p.seat ? pace : 0,
+      phase: p.phase || 0,
+      distance: (pace * 0.55) + (p.dead ? 5.5 : p.seat?.far ? p.seat.far * (p.seat.ride && this.view === 1 ? 1.6 : 1) : p.chute ? 7.5 : aiming ? 1.75 : this.indoors ? 2.35 : p.crouch ? 3.2 : 3.5),
       shoulder: p.dead ? 0 : aiming ? 0.62 : 0.5,
       lift: p.seat?.ride ? 0.9 : 0.05,
-      fov: aiming ? settings.fov * 0.8 : settings.fov + (this.indoors ? 0.12 : sprinting ? 0.07 : 0),
-      stiff: 22,
+      fov: aiming ? settings.fov * 0.8 : settings.fov + (this.indoors ? 0.12 : pace * 0.1),
+      stiff: 22 - pace * 7, // it trails a little behind a runner, and catches up
     };
   }
 
@@ -54540,7 +54978,9 @@ class CameraRig {
     s.y = damp(s.y, want.y, 11 + Math.max(0, Math.abs(want.y - s.y) - 0.5) * 30, dt);
     s.z = damp(s.z, want.z, want.stiff, dt);
     s.distance = damp(s.distance, want.distance, 6, dt);
-    s.shoulder = damp(s.shoulder, want.shoulder, 9, dt);
+    s.shoulder = damp(s.shoulder, want.shoulder * (v || this.partner ? 1 : this.hand), 7, dt);
+    s.bob = damp(s.bob || 0, want.bob || 0, 5, dt);
+    s.phase = want.phase || 0;
     s.lift = damp(s.lift, want.lift, 6, dt);
     s.fov = damp(s.fov, want.fov, 8, dt);
 
@@ -54548,8 +54988,10 @@ class CameraRig {
     const cp = Math.cos(this.pitch), fy = Math.sin(this.pitch);
     const fx = Math.sin(yaw) * cp, fz = Math.cos(yaw) * cp;
     const cam = this.camera;
-    cam.ux = cam.uz = 0;
-    cam.uy = 1;
+    const tilt = settings.shake ? this.roll : 0;
+    cam.ux = -Math.cos(yaw) * Math.sin(tilt);
+    cam.uz = Math.sin(yaw) * Math.sin(tilt);
+    cam.uy = Math.cos(tilt);
     if (p.seat?.eyes) {
       // From where the eyes are of somebody who rides, leaning as the seat does.
       const { at } = p.seat;
@@ -54573,6 +55015,13 @@ class CameraRig {
       cam.z = p.z + Math.cos(yaw) * 0.25;
     } else {
       this.place(dt, world, s, fx, fy, fz, -Math.cos(yaw), Math.sin(yaw));
+      if (settings.shake && s.bob > 0.02 && !v) {
+        // The steps of a run, no more than felt.
+        const t = s.phase * Math.PI * 2, k = s.bob * 0.02;
+        cam.y += Math.cos(t * 2) * k;
+        cam.x -= Math.cos(yaw) * Math.sin(t) * k * 0.9;
+        cam.z += Math.sin(yaw) * Math.sin(t) * k * 0.9;
+      }
     }
 
     if (settings.shake) {
@@ -54606,9 +55055,13 @@ class CameraRig {
     const colliders = world.colliders;
     // Step out to the shoulder, but never through a wall.
     let side = s.shoulder;
-    if (side > 0.01) {
-      const hit = colliders.raycast(s.x, s.y, s.z, rx, 0, rz, side + 0.25);
-      if (blocks(hit)) side = Math.max(0, hit.t - 0.25);
+    if (Math.abs(side) > 0.01) {
+      const way = Math.sign(side), hit = colliders.raycast(s.x, s.y, s.z, rx * way, 0, rz * way, Math.abs(side) + 0.25);
+      if (blocks(hit)) side = way * Math.max(0, hit.t - 0.25);
+      // A wall on that side for a while, and room on the other: then that one is the better.
+      const shut = Math.abs(side) < 0.2 && Math.abs(s.shoulder) > 0.35, other = shut && colliders.raycast(s.x, s.y, s.z, -rx * way, 0, -rz * way, 1);
+      this.round = shut && !blocks(other) ? this.round + dt : 0;
+      if (this.round > 0.55 && !world.player.vehicle && !this.partner) this.swap();
     }
     const ax = s.x + rx * side, ay = s.y, az = s.z + rz * side;
     let dx = -fx * s.distance, dy = -fy * s.distance + s.lift, dz = -fz * s.distance;
@@ -56727,6 +57180,7 @@ const __m_game_game_js = (() => {
 // rendering and HUD. Rules live in sim/, content in campaign.js, drawing in gfx/.
 
 const { World, PLAYER_HEALTH, TRAINABLE } = __m_sim_world_js;
+const { findClimb } = __m_sim_climb_js;
 const { emptyIntent, enterableVehicle, selectWeapon } = __m_sim_playerControl_js;
 const { WEAPONS, WEAPON_ORDER, raycast, hasWeapon } = __m_sim_combat_js;
 const { clearWanted, evadeTime, searchRadius } = __m_sim_police_js;
@@ -56789,6 +57243,8 @@ function hunted(w) {
   const { text, cold } = w.hidden?.kind ? w.hidden : { text: 'מחפשים אותך', cold: 1 }, left = Math.max(0, evadeTime(w.level) - w.unseen);
   return { text: `${text} · ${Math.ceil(left / cold)}`, share: left / evadeTime(w.level), mood: w.hidden?.kind ? 'hidden' : 'search' };
 }
+
+const CLIMBS = { vault: 'לקפוץ מעל', over: 'לטפס ולעבור', slide: 'להחליק על הרכב', mantle: 'לטפס למעלה' };
 
 class Game {
   constructor(parts) {
@@ -57274,6 +57730,11 @@ class Game {
       if (v && !p.held) return `${key}${v.def.horse ? 'לעלות על הסוס' : `כניסה ל${v.def.name}`}`;
       const thing = this.interact.find();
       if (thing) return key + thing.label;
+      // What one can climb says so, until it has been done a few times.
+      if (!p.held && p.onGround && !p.swimming && !p.climb && !(p.down > 0) && (this.save.stats.climbs || 0) < 8) {
+        const way = findClimb(this.world, p, Math.sin(p.yaw), Math.cos(p.yaw));
+        if (way && way.near < 1) return `${touch ? 'קפוץ' : this.input.lastDevice === 'pad' ? 'A' : 'רווח'} · ${CLIMBS[way.kind]}`;
+      }
       if (p.chute) return 'מצנח פתוח · WASD לכוון';
       if (!p.held && !p.onGround && p.y - groundHeight(p.x, p.z) > 6) return 'רווח · לפתוח מצנח';
     } else if (p.vehicle.burning) return `הרכב בוער! ${key}צא עכשיו`;
@@ -57467,6 +57928,7 @@ class Game {
       this.rig.view = (this.rig.view + 1) % VIEWS.length;
       this.hud.toast('מצלמה: ' + VIEWS[this.rig.view], 1.6);
     }
+    if (input.pressed('shoulder') && !p.vehicle) this.rig.swap();
     if (input.pressed('radio') && p.vehicle) {
       // The set is off until somebody turns it on, and the first press does just that.
       const { radio } = this.audio, station = p.vehicle.radio ? radio.next() : radio.station.id === 'off' ? radio.next() : radio.station;
@@ -57531,6 +57993,7 @@ class Game {
         case 'hit':
           if (e.source === p && (e.surface === 'flesh' || e.surface === 'punch' || e.surface === 'metal')) {
             this.hud.hitMarker(Boolean(e.killed));
+            if (e.surface === 'punch') this.effects.addShake(p.blow === 'kick' ? 0.34 : 0.17);
             if (e.surface !== 'metal') this.audio.tone(e.head ? 1900 : 1500, { gain: 0.05, duration: 0.05, type: 'triangle' });
           }
           break;
@@ -57543,6 +58006,12 @@ class Game {
         case 'death':
           if (e.source === p && e.actor !== p) this.feed.tell('killed');
           if (e.source === p && e.actor !== p && (e.actor.ai?.type === 'goon' || e.actor.kind === 'cop')) this.save.stats.kills++;
+          break;
+        case 'climb':
+          if (e.actor === p) this.save.stats.climbs = (this.save.stats.climbs || 0) + 1;
+          break;
+        case 'land':
+          if (e.actor === p) this.effects.addShake(Math.min(0.3, e.speed * 0.022));
           break;
         case 'pickup':
           this.onPickup(e.item);
